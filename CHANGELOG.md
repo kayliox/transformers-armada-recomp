@@ -1,6 +1,6 @@
 # What's new
 
-## 0.10.0
+## 1.0.0
 
 **Fixed**
 - Checking for updates works on a Steam Deck (under Proton) and on a PC without Git: the game asks GitHub over the web instead of stopping at "Git was not found". Under Proton the game cannot update itself, so F1 > About says how to update it on a Windows PC instead. Thanks to galaxyawesome.
