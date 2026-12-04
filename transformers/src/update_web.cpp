@@ -49,13 +49,16 @@ namespace update_web
             double number = 0.0;
             std::string text;
             std::vector<Json> items;
-            std::vector<std::pair<std::string, Json>> fields;
+            // An object's members as two lists (key i belongs to value i): a std::pair<std::string, Json> here would
+            // need Json complete, which clang with libstdc++ 15 refuses (vector itself may hold an incomplete type).
+            std::vector<std::string> keys;
+            std::vector<Json> values;
 
             const Json *get(const char *key) const
             {
-                for (const auto &[k, v] : fields)
-                    if (k == key)
-                        return &v;
+                for (size_t n = 0; n < keys.size(); ++n)
+                    if (keys[n] == key)
+                        return &values[n];
                 return nullptr;
             }
             std::string str(const char *key) const
@@ -203,7 +206,8 @@ namespace update_web
                             space();
                             if (i >= s.size() || s[i++] != ':' || !value(item))
                                 return false;
-                            v.fields.emplace_back(std::move(key), std::move(item));
+                            v.keys.push_back(std::move(key));
+                            v.values.push_back(std::move(item));
                             space();
                             if (i < s.size() && s[i] == ',')
                             {
