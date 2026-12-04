@@ -9,6 +9,7 @@
 #include "guest_code.h"
 #include "install_layout.h"
 #include "tf_version.h"
+#include "update_web.h"
 
 #include "ps2_runtime.h"
 #include "runtime/ee_scheduler.h"
@@ -634,6 +635,7 @@ namespace updates
             std::string forecast;             // (TODO 425) "This update rebuilds ...": how much, on this PC ("" not known)
             std::string error;
             std::time_t at = 0;
+            bool web = false; // asked GitHub over HTTPS: git could not be started (update_web.h)
         };
 
         std::mutex g_checkLock;
@@ -641,6 +643,73 @@ namespace updates
         std::condition_variable g_wake;
         std::atomic<bool> g_checkNow{false};
         std::atomic<bool> g_auto{true};
+
+        std::string setUpAtOfCopy()
+        {
+            std::ifstream in(repoRoot() / ".setup.json");
+            std::stringstream text;
+            text << in.rdbuf();
+            return field(text.str(), "SetUpAt");
+        }
+
+        // The keeping-out of the bookkeeping commits, for both checks.
+        void addChanges(Check &c, const std::vector<std::string> &lines)
+        {
+            for (std::string line : lines)
+            {
+                if (c.changes.size() >= 15)
+                    break;
+                line = trimmed(line);
+                const size_t tab = line.find('\t');
+                if (tab == std::string::npos)
+                    continue;
+                const std::string subject = line.substr(tab + 1);
+                if (subject.rfind("port: sync from the working copy", 0) == 0 || isVersionBump(subject)) // (bookkeeping)
+                    continue;
+                c.changes.push_back(line.substr(0, tab) + "  " + subject);
+            }
+        }
+
+        // Git cannot be started (the game under Proton / Wine, where the system's git is a Linux
+        // program; or no Git on this PC): GitHub is asked over HTTPS instead.
+        void runWebCheck(Check &c)
+        {
+            c.web = true;
+            update_web::Repo repo;
+            std::string error;
+            if (!update_web::readRepo(repoRoot(), repo, error))
+            {
+                c.status = Status::Failed;
+                c.error = error;
+                return;
+            }
+            c.branch = repo.branch;
+            const std::string folder = portRoot() == repoRoot() ? "" : "port/";
+            const update_web::Result w = update_web::check(repo, TF_VERSION_COMMIT, setUpAtOfCopy(), folder, TF_VERSION_NAME);
+            if (!w.ok)
+            {
+                c.status = Status::Failed;
+                c.error = w.error;
+                return;
+            }
+            c.latest = w.latest;
+            c.latestName = isVersionName(w.latestName) ? w.latestName : std::string();
+            if (w.upToDate)
+            {
+                c.status = Status::UpToDate;
+                return;
+            }
+            c.status = Status::Available;
+            c.count = w.count;
+            addChanges(c, w.changes);
+        }
+
+        // TF_UPDATE_WEB=1: the check over HTTPS even where git is there (tests).
+        bool forceWeb()
+        {
+            const char *e = std::getenv("TF_UPDATE_WEB");
+            return e && *e == '1';
+        }
 
         Check runCheck()
         {
@@ -651,11 +720,15 @@ namespace updates
                 c.status = Status::NotInstalled;
                 return c;
             }
+            if (forceWeb())
+            {
+                runWebCheck(c);
+                return c;
+            }
             Ran r = git("rev-parse --abbrev-ref HEAD");
             if (!r.started)
             {
-                c.status = Status::Failed;
-                c.error = "Git was not found";
+                runWebCheck(c);
                 return c;
             }
             c.branch = trimmed(r.out);
@@ -694,10 +767,7 @@ namespace updates
             // the copy is up to date as of the commit update.ps1 / setup.ps1 recorded (.setup.json's
             // SetUpAt), when that one comes after the build's.
             {
-                std::ifstream in(repoRoot() / ".setup.json");
-                std::stringstream text;
-                text << in.rdbuf();
-                const std::string setUpAt = field(text.str(), "SetUpAt");
+                const std::string setUpAt = setUpAtOfCopy();
                 if (known && !setUpAt.empty() && setUpAt != built && git("merge-base --is-ancestor " + built + " " + setUpAt).code == 0)
                     built = setUpAt;
             }
@@ -712,19 +782,11 @@ namespace updates
             r = git("rev-list --count " + range);
             c.count = known ? std::max(1, std::atoi(r.out.c_str())) : 0;
             r = git("log --no-merges -n 40 --format=%h%x09%s " + range);
-            std::istringstream lines(r.out);
-            std::string line;
-            while (std::getline(lines, line) && c.changes.size() < 15)
-            {
-                line = trimmed(line);
-                const size_t tab = line.find('\t');
-                if (tab == std::string::npos)
-                    continue;
-                const std::string subject = line.substr(tab + 1);
-                if (subject.rfind("port: sync from the working copy", 0) == 0 || isVersionBump(subject)) // (bookkeeping)
-                    continue;
-                c.changes.push_back(line.substr(0, tab) + "  " + subject);
-            }
+            std::istringstream text(r.out);
+            std::vector<std::string> lines;
+            for (std::string line; std::getline(text, line);)
+                lines.push_back(line);
+            addChanges(c, lines);
 #if defined(_WIN32)
             // (TODO 425) How much of the game the update rebuilds here, said before it starts (tools\update_forecast.ps1:
             // from git and the record of earlier builds; an install from before the tool says nothing)
@@ -775,7 +837,8 @@ namespace updates
                                                                               shortHash(result.latest) + ", " + std::to_string(result.count) + " commits)"
                                    : result.status == Status::NotInstalled ? "not an installed copy (no check)"
                                                                            : "could not check: " + result.error;
-                std::fprintf(stderr, "[updates] %s: %s\n", asked ? "checked (asked)" : "checked", what.c_str());
+                std::fprintf(stderr, "[updates] %s%s: %s\n", asked ? "checked (asked)" : "checked",
+                             result.web ? " over the web (no Git here)" : "", what.c_str());
                 {
                     std::lock_guard lock(g_checkLock);
                     g_check = std::move(result);
@@ -888,6 +951,9 @@ namespace updates
                 return install_layout::root() / "logs" / "update.log";
             return repo / "update.log";
         }
+        // Under Proton / Wine the game cannot update itself: the update rebuilds the game, which needs
+        // Visual Studio's build tools, and the updater is a Windows program or a PowerShell script.
+        bool canUpdateHere() { return !update_web::runningUnderWine(); }
 
         // The updater waits for this process to end and starts the game again afterwards.
         bool launchUpdater(std::string &error)
@@ -896,6 +962,11 @@ namespace updates
             if (repo.empty())
             {
                 error = "this is not an installed copy of the game (no repository to update)";
+                return false;
+            }
+            if (!canUpdateHere())
+            {
+                error = "the game runs under Proton / Wine here, where it cannot rebuild itself";
                 return false;
             }
 #if defined(_WIN32)
@@ -1421,7 +1492,7 @@ namespace updates
             g_checkNow.store(true);
             g_wake.notify_all();
         }
-        if (c.status == Status::Available)
+        if (c.status == Status::Available && canUpdateHere())
         {
             ImGui::SameLine();
             if (menu_style::button("Update now", true))
@@ -1448,6 +1519,12 @@ namespace updates
                                 "Remembered for the next updates; the setup's update window shows the same choice.");
         if (!g_startGameNote.empty())
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(menu_style::colour("red")), "%s", g_startGameNote.c_str());
+        if (c.web && (c.status == Status::UpToDate || c.status == Status::Available))
+            ImGui::TextDisabled("Checked with GitHub over the web: Git cannot be started here.");
+        if (c.status == Status::Available && !canUpdateHere())
+            ImGui::TextWrapped("The game runs under Proton here (a Steam Deck or another Linux PC), where it cannot rebuild itself. "
+                               "Update it on a Windows PC (tfa-setup.exe, or update.ps1 in its folder) and copy the folder over, "
+                               "or use a Linux build of the game.");
         if (g_phase == Phase::Saving)
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(menu_style::colour("amber")), "Saving this moment...");
         else if (g_phase == Phase::Quitting && g_updaterHidden)

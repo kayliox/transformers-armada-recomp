@@ -1,5 +1,12 @@
 # What's new
 
+## 0.10.0
+
+**Fixed**
+- Checking for updates works on a Steam Deck (under Proton) and on a PC without Git: the game asks GitHub over the web instead of stopping at "Git was not found". Under Proton the game cannot update itself, so F1 > About says how to update it on a Windows PC instead. Thanks to galaxyawesome.
+- Amazon, the Heavy Unit boss: the shockwave rings of his ground slam are a clear, glass-like ripple again, as on the PS2, instead of a flat brown band. Thanks to wayneng1997.
+- The pictures in the Extras gallery (concept art, toy photos, instruction sheets) are shown at their own shape again: with the widescreen option on they were squeezed (round wheels looked oval), and with "Menus and movies" set to Stretched they were stretched across a wide screen. They are never shown wider than 16:9; a wider screen gets black at the sides. Thanks to wayneng1997.
+
 ## 0.9.9 hotfix
 
 **Fixed**

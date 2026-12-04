@@ -105,6 +105,11 @@ namespace nr
             // S the normal dotted with the direction to the eye q0 (plus q0.w), T and Q the mesh's. Unknown, the ball drew
             // with its white vertex colour and the mesh's own UVs, added in: a solid white ball (0x25e0 then sends alpha 0).
             {0x1E70u, 0x2030u, 0x160CDCF173F65748ull, Routine::ViewRamp},
+            // (TODO 461) taShader_HeatHaze's code (the decomp's taShaderMicrocode_HeatHaze, 0x6005C0, 0x560 bytes; at 0x2200 of image
+            // dbeea55643a83fac, read on captured batches, PS2X_VU1_CAPTURE="2200/q35 1410/q3e 0480/qd"): the Heavy Unit's ground-slam
+            // rings (GROUNDSTOMPREACTION, "Tweakable Model Haze") and the other haze models. Unknown, the ring drew the screen copy
+            // ("Downsampled Screen 1") on the mesh's own UVs (all 0): one flat brown-grey band instead of the PS2's clear warp.
+            {0x2200u, 0x2760u, 0x5F1A890DC34E4C01ull, Routine::HeatHaze, true},
         };
 
         struct Tracker
@@ -150,6 +155,10 @@ namespace nr
                     // (TODO 305: TF_NATIVE_VIEWRAMP=0 - the tractor beam's ball's 0x1e70 left unknown, as before)
                     static const bool rampOff = std::getenv("TF_NATIVE_VIEWRAMP") && *std::getenv("TF_NATIVE_VIEWRAMP") == '0';
                     if (rampOff && k.routine == Routine::ViewRamp)
+                        continue;
+                    // (TODO 461: TF_NATIVE_HAZE=0 - the heat haze's 0x2200 left unknown, as before)
+                    static const bool hazeOff = std::getenv("TF_NATIVE_HAZE") && *std::getenv("TF_NATIVE_HAZE") == '0';
+                    if (hazeOff && k.routine == Routine::HeatHaze)
                         continue;
                     const uint32_t size = k.end - k.start;
                     const bool at = k.start == address || (k.anywhere && !anywhereOff && address + size <= sizeof(t.micro));

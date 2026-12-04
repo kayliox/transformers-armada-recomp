@@ -11,6 +11,10 @@
 // GCM_INTERACTIVE=never: the game's repository is public and needs no sign-in; a copy of another
 // one uses the sign-in it was cloned with): `git fetch origin <branch>`, then the commits on
 // origin/<branch> the build is not made from. It follows the copy's own origin and branch.
+// Where git cannot be started - the game run under Proton / Wine on a Steam Deck or another Linux PC
+// (the system's git is a Linux program), or a PC without Git - it asks GitHub over HTTPS instead
+// (update_web.h: the same answer, no sign-in, no git). Under Proton "Update now" is not offered: the
+// update rebuilds the game, which needs Windows' build tools; About says how to update instead.
 // On a thread of its own, never in the frame: 20 s after start, then every 4 hours while "Check for
 // updates automatically" (TF_UPDATE_CHECK, on by default) is on, and when "Check now" is pressed.
 //
@@ -29,7 +33,7 @@
 // of the one the game's folder is in), TF_UPDATE_HIDDEN=1 (the updater without a window: worker
 // tests), TF_UPDATE_TEST=<vblank> (presses "Update now" at that tick), TF_UPDATE_CHECK_AT=<seconds>
 // (the first automatic check that many seconds after start, instead of 20), TF_RESUME=0 (a resume
-// left by an update is not loaded).
+// left by an update is not loaded), TF_UPDATE_WEB=1 (the check over HTTPS even where git is there).
 
 #include <functional>
 #include <string>

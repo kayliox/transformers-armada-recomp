@@ -563,6 +563,24 @@ namespace
         g_movieRender[I](rdram, ctx, runtime);
     }
 
+    // (TODO 462, wayneng1997) The Extras gallery's pictures (taScreenExtrasArtViewer, its Render 0x59C840..0x59CF40) are
+    // drawn on the game's 640 x 480 screen one texel to a unit: the picture's file (512 x 512, its top 480 rows) at x 0..512
+    // and its caption strip (the _b file, turned) at 512..640 - square texels on a 4:3 TV. With the game's widescreen
+    // option on (byte 4, read there through 0x278080) it draws the same picture 3/4 as wide (x 80..464..560) for a 16:9 TV
+    // to widen. The front end is shown at 4:3 here ("Menus and movies": Original, TODO 341), so with the option on the
+    // pictures came out 3/4 too narrow (round wheels oval, 0.75 : 1), and at Stretched as wide as the screen (1.30 : 1 at
+    // 21:9). While the viewer draws: its option read answers for the shape the screen is SHOWN at (narrow pictures for a
+    // shape of 16:9 or wider, the full ones at 4:3), and the screen is no wider than 16:9 (black at the sides of a wider
+    // one) - each picture at its own shape on every screen. PCSX2 shows the same narrowed picture on a 4:3 screen with
+    // the option on (0.70 : 1 there, its frame's overscan included). TF_GALLERY_SHAPE=0: as before.
+    constexpr uint32_t kArtViewerRender = TF_GA(0x0059C840u), kArtViewerRenderEnd = TF_GA(0x0059CF40u);
+    int g_artViewerFrames = 0; // (frames left that count as "the viewer is drawing": set at each of its option reads)
+    bool galleryShapeOn()
+    {
+        static const bool off = std::getenv("TF_GALLERY_SHAPE") && *std::getenv("TF_GALLERY_SHAPE") == '0';
+        return !off;
+    }
+
     void updateDisplayAspect(const uint8_t *rdram)
     {
         float aspect = g_liveFmvStreams != 0 ? movieFrameAspect(rdram) : 4.0f / 3.0f;
@@ -646,7 +664,13 @@ namespace
                 aspect = std::min(aspect, 4.0f / 3.0f);
             else if (shape == start_screens::ScreenShape::Wide)
                 aspect = std::min(aspect, 16.0f / 9.0f);
+            // (TODO 462) the Extras gallery's picture viewer: shown at one of the two shapes the game draws it for, 16:9
+            // when the screen is at least that wide (never wider), else 4:3 (a 16:10 screen's 1.6 would fit neither)
+            if (g_artViewerFrames > 0 && galleryShapeOn())
+                aspect = aspect >= 16.0f / 9.0f - 0.01f ? 16.0f / 9.0f : 4.0f / 3.0f;
         }
+        if (g_artViewerFrames > 0)
+            --g_artViewerFrames;
         static float shown = 0.0f;
         if (aspect != shown)
         {
@@ -836,6 +860,20 @@ namespace
         g_optionByIndex(rdram, ctx, runtime);
         if (index == 1u && invertFlipped() && ctx->pc == getRegU32(ctx, 31))
             SET_GPR_U32(ctx, 2, getRegU32(ctx, 2) == 0u ? 1u : 0u);
+        // (TODO 462) the gallery viewer's widescreen read: the shape the screen is shown at, not the stored option
+        const uint32_t caller = getRegU32(ctx, 31);
+        if (index == 4u && caller >= kArtViewerRender && caller < kArtViewerRenderEnd && ctx->pc == caller && galleryShapeOn())
+        {
+            g_artViewerFrames = 8;
+            const bool narrow = ps2_host_display::displayAspect() > 1.5f;
+            const uint32_t now = (getRegU32(ctx, 2) != 0u ? 1u : 0u) | (narrow ? 2u : 0u);
+            static uint32_t told = ~0u; // (logged at each change of option or answer, not every frame)
+            if (now != told)
+                std::fprintf(stderr, "[tf] Extras gallery: pictures drawn for a %s screen (the option %u, shown at %.3f:1)\n",
+                             narrow ? "16:9" : "4:3", now & 1u, ps2_host_display::displayAspect());
+            told = now;
+            SET_GPR_U32(ctx, 2, narrow ? 1u : 0u);
+        }
     }
     void optionSet(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {

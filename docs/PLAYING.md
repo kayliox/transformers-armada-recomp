@@ -257,6 +257,9 @@ If you changed files in the install folder yourself, the update keeps your chang
 
 To turn the automatic check off: **F1 > About > Check for updates automatically**.
 
+On a Steam Deck or another Linux PC (Proton) the check works too, without Git: it asks GitHub directly. There is no
+**Update now** there, because building needs Windows: update on your Windows PC and copy the folder over again.
+
 ## Your files
 
 Everything the setup makes from your disc stays on your PC.

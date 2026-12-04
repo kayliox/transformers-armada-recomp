@@ -10,7 +10,8 @@
 // 7 the lit metal's reflection (0x2800, context 1); 8 its lit base (context 2); 9 an instance's
 // (0x1ac0 of bec5: the vertex's times the instance's tint).
 // ST modes: 0 the mesh's; 1 the position through q0-q3 (0x21b0); 2 a 2x3 matrix (0x1ac0: scrolling);
-// 3 the sphere map of the view reflected about the normal (0x2800); ... 9 S = N.V, T the mesh's (0x1e70 of 6b20).
+// 3 the sphere map of the view reflected about the normal (0x2800); ... 9 S = N.V, T the mesh's (0x1e70 of 6b20);
+// 11 the unmoved position through q0-q3, x and y over z (0x2200, the heat haze: TODO 461).
 // Alpha modes: 0 the colour's; 1 the distance from a plane (0x3660), 0 to 128.
 #include "nr_types.h"
 #include "nr_frame.h" // (frame::softSun: TODO 349 (c))
@@ -324,6 +325,25 @@ namespace nr
         // 0x1e70 (image 83f1; the Starship's walls): ST a projection - the vertex moved along its normal
         // by q4.w through q0-q3, 0.5 + 0.5 * (x, y) / z - of the light pattern the frame drew into a
         // 256 x 256 target; colour q5 * (max(N.L, 0) + L.w), L = q6, at most 255, alpha q5.w.
+        // (TODO 461) 0x2200 (taShader_HeatHaze; image dbeea556, then 0x1410): the haze model, read on captured batches
+        // (tools/vu1_trace.py --vertex): its vertex moved by two waves - q5 / q6 their direction and phase, q4 amplitude and
+        // frequency of each, the water's cubic s - s^3 - both times max(N . V, 0) (V the unit direction to the eye q8, N the
+        // vertex's normal), so only the parts facing the eye ripple; ST the UNMOVED vertex through q0-q3 (taShader_HeatHaze
+        // LoadContext: the screen transform times the texture bias), divided by its z - the place the vertex had on the screen
+        // copy ("Downsampled Screen 1", TBP 0x3A00) the draw samples; colour q7 (the material colour times the haze strength,
+        // FTOI0), alpha 128 * max(N . V, 0). Drawn with ALPHA Cs * FIX: the scene behind, shifted where the waves move the
+        // vertices - the PS2's clear "glass" ring.
+        if (const Qword *haze = sh.blockOf(Routine::HeatHaze))
+        {
+            Pass p = basePass(d);
+            p.mode[0] = 22.0f;
+            p.mode[1] = 11.0f;
+            p.mode[2] = 7.0f;
+            for (int q = 0; q < 9; ++q)
+                copy(p.p[q], haze[q]);
+            out.push_back(p);
+            return;
+        }
         if (const Qword *light = sh.blockOf(Routine::ProjectedLight))
         {
             Pass p = basePass(d);

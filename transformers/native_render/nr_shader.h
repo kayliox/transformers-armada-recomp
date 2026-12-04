@@ -41,6 +41,8 @@ namespace nr
         CityBlocks,            // 0x22c0 (image a31dd0bedf37226c): a box per vertex, one face of it a batch (Cybertron's city, TODO 162)
         ElectricShock,         // 0x1ac0 (image 83f1438f69bcf7be): taShader_ElectricShock - the stunned creature's crackling shell (TODO 290)
         ViewRamp,              // 0x1e70 (image 6b20c90260be78a4): S = N.V (V towards the eye q0), T and Q the mesh's - the tractor beam's ball (TODO 305)
+        HeatHaze,              // 0x2200 (image dbeea55643a83fac, found anywhere): taShader_HeatHaze - the vertex moved by two waves, ST its
+                               // unmoved place on the screen copy (the Heavy Unit's slam rings, TODO 461)
     };
 
     constexpr uint32_t kMaxRoutines = 6;

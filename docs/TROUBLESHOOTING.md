@@ -120,9 +120,12 @@ output device.
 
 ### The update says "Could not check"
 
-The game checks for updates with Git in the background. Check your internet connection. You can always update by
-hand: start `tfa-setup.exe` in the folder you installed into while holding **Shift**, then **Update**, or run
-`.\update.ps1` in its `transformers-armada-recomp` folder.
+The game checks for updates with Git in the background, or straight with GitHub when Git is not there (a Steam Deck,
+for example). Check your internet connection. "Too many checks from this network" goes away by itself within an
+hour. You can always update by hand: start `tfa-setup.exe` in the folder you installed into while holding **Shift**,
+then **Update**, or run `.\update.ps1` in its `transformers-armada-recomp` folder.
+
+Older versions said "Git was not found" on a Steam Deck. That is fixed: the check now works there without Git.
 
 ### The game crashes right at start on a laptop with NVIDIA graphics
 

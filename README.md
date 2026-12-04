@@ -249,6 +249,8 @@ Tips for the Deck:
 - The settings menu opens with **F1**, or by holding **View** and **Menu** together on the Deck's controls (the
   Deck's buttons work like an Xbox controller).
 - In **F1 > Graphics**, the **Low** or **Medium** preset suits the Deck best.
+- The game checks for updates under Proton too (**F1 > About**) and says when a new version is out, but it cannot
+  update itself there: building needs Windows. Update it on your Windows PC, then copy the folder again (step 2).
 - You can also run the game natively on the Deck, without Proton: see the next section.
 
 ## Linux and Steam Deck (native)

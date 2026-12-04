@@ -262,6 +262,21 @@ VsOut vs(VsIn i)
         ipos = i.pos + dn * p[1].z;
         shockSt = dn.yz + p[1].xy;
     }
+    // (TODO 461) The heat haze (mode.z 7: taShader_HeatHaze, image dbeea556's 0x2200): the vertex moved by two waves (q4
+    // amplitude and frequency of each, q5 / q6 direction and phase - the water's cubic), both times max(N . V, 0), V the
+    // unit direction to the eye q8; ST (sm 11) from the unmoved vertex, so the screen copy shows through, shifted.
+    float hazeFacing = 0.0;
+    if ((int)mode.z == 7)
+    {
+        hazeFacing = max(dot(i.normal, normalize(p[8].xyz - i.pos)), 0.0);
+        // (A wave the game leaves unused has amplitude 0 and its period at FLT_MAX: on VU1 the phase saturates and the term
+        // is 0; on the GPU FLT_MAX * FLT_MAX is inf and inf - inf NaN, which threw the whole ring away. So an unused or
+        // non-finite wave is left out, as VU1 ends up with it.)
+        const float ph1 = (dot(i.pos, p[5].xyz) + p[5].w) * p[4].y, ph2 = (dot(i.pos, p[6].xyz) + p[6].w) * p[4].w;
+        const float w1 = (p[4].x != 0.0 && abs(ph1) < 1e30) ? waveOf(ph1) * p[4].x : 0.0;
+        const float w2 = (p[4].z != 0.0 && abs(ph2) < 1e30) ? waveOf(ph2) * p[4].z : 0.0;
+        ipos = i.pos + (p[5].xyz * w1 + p[6].xyz * w2) * hazeFacing;
+    }
     // (TODO 162) Cybertron's city (mode.z 5: image a31d's 0x22c0, traced on captured batches): a building a vertex -
     // the centre its position, the half sizes its ST, the height its colour's alpha times 10, the foot z times p5.w -
     // and a corner of the face the batch draws (p1.x) in size (0-3: the strip's order). A side is the one facing the eye
@@ -413,6 +428,8 @@ VsOut vs(VsIn i)
         c = trunc(lerp(p[1], p[2], smearT));                              // 0x2220: q1, or q2 where moved
     else if (cm == 21)
         c = trunc(P0);                                                    // (TODO 290) the electric shock: q1, FTOI0
+    else if (cm == 22)
+        c = float4(trunc(p[7].rgb), trunc(128.0 * hazeFacing));          // (TODO 461) the heat haze: q7, alpha 128 N.V
     if ((int)mode.z == 5)
         c = cityColour;                                                   // (TODO 162) 0x22c0: the city's face
     // (cm 14, the water's base: the vertex's colour as it is.)
@@ -504,6 +521,12 @@ VsOut vs(VsIn i)
     }
     else if (sm == 10)
         st = float2(dot(i.normal, normalize(p[8].xyz - i.pos)) + p[8].w, i.uv.y); // (TODO 305) 0x1e70 of 6b20: S = N.V, T the mesh's
+    else if (sm == 11)
+    {
+        // (TODO 461) 0x2200: the unmoved vertex through q0-q3, x and y over z - where it lies on the screen copy.
+        const float4 k = P0 * i.pos.x + p[1] * i.pos.y + p[2] * i.pos.z + p[3];
+        st = k.xy / k.z;
+    }
     if ((int)mode.z == 5)
         st = citySt;
     if ((int)mode.z == 6)
