@@ -32,6 +32,7 @@ namespace hd_pack
         std::mutex g_mutex;
         std::string g_status;
         std::atomic<bool> g_busy{false};
+        std::string g_atStart; // (TODO 464: the pack this run started with)
 
         void say(const std::string &text)
         {
@@ -135,6 +136,7 @@ namespace hd_pack
             if (fs::is_directory(folder / "TFA", ec) && fs::is_directory(folder / "TFA2", ec))
             {
                 ps2_settings::noteChanged("TF_HIRES_DIR", where);
+                ps2_settings::noteChanged("TF_HD_PACK", ""); // (TODO 464: a chosen pack would win over it)
                 ps2_settings::noteChanged("TF_HIRES", "");
                 say("HD textures in this port's own layout found. Restart the game to use them.");
                 return;
@@ -152,7 +154,9 @@ namespace hd_pack
             return;
         say("Choose the folder of your pack (the one with SLUS-20668 or replacements in it, or any folder above).");
         std::thread([] {
-            const std::wstring folder = pickFolder();
+            // (TODO 464, tests: TF_HD_PACK_PICK=<folder> stands in for the folder picker, which a hidden window cannot show)
+            const char *pick = std::getenv("TF_HD_PACK_PICK");
+            const std::wstring folder = pick && *pick ? fs::path(pick).wstring() : pickFolder();
             if (folder.empty())
                 say("No folder chosen.");
             else
@@ -175,6 +179,11 @@ namespace hd_pack
         return ps2_settings::value("TF_HD_PACK");
     }
 
+    std::string atStart()
+    {
+        return g_atStart;
+    }
+
     void addSettings()
     {
         // (Found on the Vostro, TODO 290 (17): without these noteChanged wrote nothing - it only writes settings it
@@ -190,11 +199,12 @@ namespace hd_pack
             s.available = []() { return false; };
             ps2_settings::add(std::move(s));
         }
+        g_atStart = current();
     }
 
     void forget()
     {
         ps2_settings::noteChanged("TF_HD_PACK", "");
-        say("The pack is no longer used (after a restart): the game's own textures.");
+        say("Stopped using the pack.");
     }
 }

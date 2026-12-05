@@ -1635,7 +1635,8 @@ namespace mod_menu
             {"TF_NATIVE_QUALITY", "Texture quality", "Texture sharpness and filtering. Low suits 4 GB cards. Takes a restart."},
             {"TF_SHARP_TEXTURES", "Sharp distant textures", "Keeps textures sharp into the distance on high-resolution screens."},
             {"TF_SMOOTH_TEXTURES", "Smooth textures", "Keeps the game's own textures smooth up close at 1440p and 4K. Off: hard texels, as on the PS2."},
-            {"TF_HIRES", "HD textures", "The HD textures made from your disc. Off: the game's own. Takes a restart."},
+            {"TF_HIRES", "HD textures", "The HD textures made from your disc, or your PCSX2 texture pack while one is chosen. Off: the game's own. "
+                                        "Takes a restart."},
             {"PS2X_TEXTURE_PACK", "Texture pack", "Emulated renderer: PCSX2 texture packs from a replacements folder."},
             {"PS2X_GPU_ANISOTROPY", "Texture pack filtering", "Emulated renderer: how sharp a texture pack stays at an angle."},
             {"TF_MOUSE", "Mouse in the game", "Off: the game ignores the mouse (camera, buttons, menus), for controller play. F1 still uses it."},
@@ -2068,6 +2069,45 @@ namespace mod_menu
             ImGui::PopStyleColor();
         }
 
+        // (TODO 464) Which HD textures are drawn, under the HD texture buttons: the PCSX2 pack while one is chosen (it wins over a
+        // set made here), else the set made here, else the game's own. A choice made this run counts after a restart.
+        void hdInUse(bool madeSet, bool lowEnd = false)
+        {
+            // (tests: TF_HD_PACK_PICK=<folder> presses the pack button once with that folder picked, =stop presses Stop)
+            if (static bool pressed = false; !pressed)
+                if (const char *pick = std::getenv("TF_HD_PACK_PICK"); pick && *pick)
+                {
+                    pressed = true;
+                    if (std::string(pick) == "stop")
+                        hd_pack::forget();
+                    else
+                        hd_pack::choose();
+                }
+            const std::string pack = hd_pack::current(), was = hd_pack::atStart();
+            const bool off = ps2_settings::value("TF_HIRES") == "0";
+            std::string line;
+            if (off)
+                line = "HD textures are Off: the game's own textures.";
+            else if (!pack.empty() && pack == was)
+                line = "In use: your PCSX2 texture pack (" + pack + "). While it is chosen, it is used instead of the HD textures "
+                       "made here.";
+            else if (!pack.empty())
+                line = "Chosen for the next start: your PCSX2 texture pack (" + pack + ").";
+            else if (!was.empty())
+                line = "The pack is still in use until you restart the game.";
+            else if (madeSet)
+                line = "In use: the HD textures made on this PC.";
+            else if (lowEnd)
+                line = "In use: the game's own textures.";
+            else
+                line = "In use: the game's own textures, until HD textures are made here.";
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(ImVec4(0.55f, 0.75f, 1.0f, 1.0f), "%s", line.c_str());
+            if (const std::string st = hd_pack::status(); !st.empty())
+                ImGui::TextWrapped("%s", st.c_str());
+            ImGui::PopTextWrapPos();
+        }
+
         void pageGraphics()
         {
             driverWarning();
@@ -2157,16 +2197,18 @@ namespace mod_menu
                         // (TODO 290 (17)) Their only HD textures: a PCSX2 texture pack of the player's own, used where it is.
                         if (menu_style::button("I have HD textures (PCSX2 pack)"))
                             hd_pack::choose();
-                        const std::string pack = hd_pack::current();
-                        if (!pack.empty())
+                        if (!hd_pack::current().empty())
                         {
                             ImGui::SameLine();
                             if (menu_style::button("Stop using the pack"))
                                 hd_pack::forget();
-                            ImGui::TextDisabled("Pack: %s", pack.c_str());
                         }
-                        if (const std::string st = hd_pack::status(); !st.empty())
-                            ImGui::TextWrapped("%s", st.c_str());
+                        // (a set made before this PC counted as low end is still drawn: told as such)
+                        static std::string lowLabel;
+                        static double lowAt = -100.0;
+                        if (ImGui::GetTime() - lowAt > 2.0)
+                            lowLabel = hd_progress::makeLabel(), lowAt = ImGui::GetTime();
+                        hdInUse(lowLabel == "Verify HD textures" || lowLabel == "Verifying HD textures", true);
                     }
                     else
                     {
@@ -2204,6 +2246,17 @@ namespace mod_menu
                             noteAt = ImGui::GetTime();
                             labelAt = -100.0;
                         }
+                    }
+                    // (TODO 464, asked by Venkai) A PCSX2 texture pack in place of the HD textures made here, on every PC:
+                    // used where it is, never copied; while it is chosen it wins (hdInUse says which is drawn). On a line of its
+                    // own: beside Open / Make / Remake it ran past the window's edge.
+                    if (menu_style::button("Use a PCSX2 texture pack"))
+                        hd_pack::choose();
+                    if (!hd_pack::current().empty())
+                    {
+                        ImGui::SameLine();
+                        if (menu_style::button("Stop using the pack"))
+                            hd_pack::forget();
                     }
                     if (card)
                     {
@@ -2274,10 +2327,12 @@ namespace mod_menu
                     }
                     if (!note.empty() && ImGui::GetTime() - noteAt < 10.0)
                         ImGui::TextDisabled("%s", note.c_str());
+                    hdInUse(makeLabel == "Verify HD textures" || makeLabel == "Verifying HD textures");
                     }
                 }
                 else
-                    listItem("Open texture folder, Make / Verify HD textures, Remake broken images (buttons), HD texture preset");
+                    listItem("Open texture folder, Make / Verify HD textures, Remake broken images, Use a PCSX2 texture pack, "
+                             "Stop using the pack (buttons), HD texture preset");
             }
             keyRow("TF_SMOOTH_TEXTURES");
             keyRow("TF_NATIVE_BLOOM"); // (Glow)

@@ -1,5 +1,10 @@
 # What's new
 
+## 1.0.2
+
+**New**
+- F1 > Graphics: "Use a PCSX2 texture pack" on every PC, next to Make HD textures. Pick the pack's folder and restart: the pack is used where it is, nothing is copied. While it is chosen it is used instead of the HD textures made on your PC; "Stop using the pack" goes back to them. A line under the buttons says which textures are in use. Thanks to Venkai.
+
 ## 1.0.1
 
 **Fixed**
