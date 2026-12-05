@@ -529,3 +529,24 @@ That this is the rest/anti-jitter behaviour is an inference, hence "medium".
   port refers to them. Apart from `0x6CDA44`, no source constant has a store or a pointer
   taken to it.
 - The new sites overlap none of the existing patches.
+
+## Added later: Cyclonus' whirlwind grab (TODO 463, 2026-12-05)
+
+`0x52FCA0` (`taMeleeWhirlwindGrabCommand::Update`) turns Cyclonus
+every call: stage 3 (the spin, 5 s by its own clock) by `speed` degrees (`0.017453292 x speed`, speed 10 rising to
+16), stage 4 (the throw, until its animation is half through) by `0.27925268` (16 degrees). The throw's direction is
+his rotation applied to (1, 0, 1) when stage 4 lets go, so the per-frame turn changes both the spin's speed and where
+the player is thrown. Four `lwc1` sites, each register used only for that call's angle (both branches of the
+transform-or-identity read):
+
+| Site | Was | Now | Free word | Value at 30 (const @) | Kind |
+|---|---|---|---|---|---|
+| `0x5300F8` | `C7809C68` `lwc1 $f0, -0x6398($gp)` | `C780B34C` | `0x6CE43C` | 0.017453292 (`0x6CCD58`) | increment |
+| `0x53012C` | `C7809C68` | `C780B34C` | `0x6CE43C` | same | increment |
+| `0x530268` | `C78C9DC0` `lwc1 $f12, -0x6240($gp)` | `C78CB350` | `0x6CE440` | 0.27925268 (`0x6CCEB0`) | increment |
+| `0x530298` | `C78C9DC0` | `C78CB350` | `0x6CE440` | same | increment |
+
+The block `0x6CD2A0`..`0x6CD2FC` is full and `0x6CD300` on belongs to the C runtime (`0x102500` reads its bytes), so
+the two words sit in `0x6CE43C`..`0x6CE47C`: the gap between `.sdata`'s last object (`0x6CE438`, a float of
+`taSidekickStateRagdoll`) and `.sbss` (`0x6CE480`). 0 in the ELF, no gp-relative or lui-formed access in the code,
+not cleared by crt0 (which starts at `0x6CE480`).

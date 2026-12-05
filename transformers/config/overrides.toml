@@ -201,6 +201,12 @@ instructions = [
   { address = "0x4955e4", value = "0xc780a1d8" }, # 0x495390 +0xD8 *= 0.9 (+0x100 clear): damp 0.9 (was lwc1 $f0, -0x65D8($gp))
   { address = "0x484030", value = "0xc780a1ec" }, # 0x483FC0 +0x164 += 5 deg (bone 0x1F0 opens to 90 deg): increment 0.0872665 (was lwc1 $f0, -0x6344($gp))
   { address = "0x4840c8", value = "0xc781a1ec" }, # 0x483FC0 +0x164 -= 5 deg (closes to 0): increment 0.0872665 (was lwc1 $f1, -0x6344($gp))
+  # (TODO 463) Cyclonus' whirlwind grab (0x52FCA0, taMeleeWhirlwindGrabCommand::Update) turns him a fixed angle per call:
+  # the words at 0x6CE43C / 0x6CE440 (the gap between .sdata's end and .sbss) hold the angles x 30/R (setFrameWords).
+  { address = "0x5300f8", value = "0xc780b34c" }, # 0x52FCA0 stage 3 (spin) turn += speed deg: deg->rad 0.017453292 x 30/R (was lwc1 $f0, -0x6398($gp))
+  { address = "0x53012c", value = "0xc780b34c" }, # 0x52FCA0 stage 3, the other branch (no transform yet): same (was lwc1 $f0, -0x6398($gp))
+  { address = "0x530268", value = "0xc78cb350" }, # 0x52FCA0 stage 4 (throw) turn += 16 deg: increment 0.27925268 (was lwc1 $f12, -0x6240($gp))
+  { address = "0x530298", value = "0xc78cb350" }, # 0x52FCA0 stage 4, the other branch: same (was lwc1 $f12, -0x6240($gp))
   { address = "0x52a5ec", value = "0xc780a1b0" }, # 0x52A440 gp-0x34C4 (vertical accel) toward state+0x10: share 0.2 (was lwc1 $f0, -0x7388($gp))
   { address = "0x52a51c", value = "0xc782a1e4" }, # 0x52A440 v.xy += 0.1*dir (both components), then speed cap: increment 0.1 (was lwc1 $f2, -0x748C($gp))
   # Cosmetic: a shader's drift, snow, a beam, the tree fades, sound fades, the rumble baseline:

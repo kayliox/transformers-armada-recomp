@@ -1,5 +1,10 @@
 # What's new
 
+## 1.0.1
+
+**Fixed**
+- Deep Amazon, the Cyclonus fight: his spinning grab turns at the same speed at every frame rate and throws you off the Sun Temple as it should. Above 60 frames a second he spun several times too fast and often let go facing the wrong way. Thanks to Venkai.
+
 ## 1.0.0
 
 **Fixed**

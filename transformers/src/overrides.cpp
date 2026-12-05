@@ -3163,7 +3163,16 @@ namespace
         {0x006CD2F0u, 0x006CBF04u, PerFrame::Amount}, // 0.0003: an ambience fade
         {0x006CD2F4u, 0x006CBE10u, PerFrame::Amount}, // 0.0005: area sounds' fades
         {0x006CD2F8u, 0x006CBD5Cu, PerFrame::Amount}, // 0.005: the wind's fade
+        // (TODO 463) Cyclonus' whirlwind grab (0x52FCA0): his turn a call in the spin (speed degrees, this the
+        // degrees-to-radians factor) and in the throw (16 degrees). The two words sit in the gap between .sdata's last
+        // object (0x6CE438) and .sbss (0x6CE480): 0 in the executable, never addressed by the game.
+        {0x006CE43Cu, 0x006CCD58u, PerFrame::Amount}, // 0.017453292: the spin's degrees a call, in radians
+        {0x006CE440u, 0x006CCEB0u, PerFrame::Amount}, // 0.27925268: the throw's 16 degrees a call
     };
+    // (TODO 463) TF_CYCLONUS_SPIN=0: the whirlwind's two words keep the console's per-frame angles at every rate (as before:
+    // at 144 he turns 4.8 times as fast). For comparisons.
+    bool g_cyclonusSpinAtRate = true;
+    constexpr uint32_t kWhirlwindWords[] = {0x006CE43Cu, 0x006CE440u};
     // The physics smoothing of every body (0x1B3AE0) keeps s = (s + c p) d with c = 0.1 and
     // d = 1/1.1, a share of 1 - d a frame (and the orientation's normalise(q + c q') the same):
     // at R d^(30/R) and c = 1/d - 1, written together.
@@ -3532,6 +3541,8 @@ namespace
                     break;
                 }
             }
+            if (!g_cyclonusSpinAtRate && (w.address == kWhirlwindWords[0] || w.address == kWhirlwindWords[1]))
+                value = atThirty;
             write(w.address, value);
         }
         if (g_levelRate == 0)
@@ -3554,6 +3565,145 @@ namespace
         write(kReload, read(kReloadSource) + (consolePeriod - period));
         g_levelFramePeriod = period;
         g_consoleFramePeriod = consolePeriod;
+    }
+
+    // (TODO 463) TF_WHIRL_LOG=1: Cyclonus' whirlwind grab (0x52FCA0) logged - each stage change, then at the throw the
+    // turn in the spin and in the throw (degrees, and per game second, from his rotation call to call), the throw's
+    // direction (his rotation applied to (1, 0, 1), as the game does) and, when the command ends, where the player is
+    // against him, and 6 game seconds later where the player has landed (more than 8 units below where Cyclonus stood =
+    // thrown off the temple's top).
+    constexpr uint32_t kWhirlwindUpdate = TF_GA(0x0052FCA0u);
+    PS2Runtime::RecompiledFunction g_whirlwindUpdate = nullptr;
+    struct WhirlwindTrack
+    {
+        uint32_t command = 0u;
+        int stage = -1;
+        bool active = false;
+        float q[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        float spinTurn = 0.0f, throwTurn = 0.0f, spinTime = 0.0f, throwTime = 0.0f;
+        int spinCalls = 0, throwCalls = 0;
+        float follow = -1.0f, roof[3] = {}, lowest = 0.0f; // (after the grab: game seconds followed, where he stood)
+        uint32_t player = 0u;
+    };
+    WhirlwindTrack g_whirl;
+    bool readActorPose(const uint8_t *rdram, uint32_t actor, float pos[3], float rot[4])
+    {
+        if (actor < 0x00100000u || actor >= PS2_RAM_SIZE - 0x10u)
+            return false;
+        uint32_t node = 0u, xf = 0u;
+        std::memcpy(&node, rdram + actor + 0x0Cu, 4); // taActorBase::sceneNode
+        if (node < 0x00100000u || node >= PS2_RAM_SIZE - 0x20u)
+            return false;
+        std::memcpy(&xf, rdram + node + 0x14u, 4); // vlSceneNode::transform
+        if (xf < 0x00100000u || xf >= PS2_RAM_SIZE - 0x50u)
+            return false;
+        std::memcpy(pos, rdram + xf + 0x30u, 12); // mlTransform::position
+        if (rot)
+            std::memcpy(rot, rdram + xf + 0x40u, 16); // mlTransform::rotation x, y, z, w
+        return true;
+    }
+    void whirlwindLogged(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t command = getRegU32(ctx, 4);
+        const float dt = ctx->f[12];
+        g_whirlwindUpdate(rdram, ctx, runtime);
+        if (command < 0x00100000u || command >= PS2_RAM_SIZE - 0x30u)
+            return;
+        int32_t stage = 0;
+        uint32_t actor = 0u, target = 0u;
+        std::memcpy(&stage, rdram + command + 0x0Cu, 4);
+        std::memcpy(&actor, rdram + command + 0x08u, 4);
+        std::memcpy(&target, rdram + command + 0x20u, 4);
+        const bool active = rdram[command + 0x25u] != 0u;
+        float cpos[3] = {}, ppos[3] = {}, q[4] = {};
+        if (!readActorPose(rdram, actor, cpos, q))
+            return;
+        const bool havePlayer = readActorPose(rdram, target, ppos, nullptr);
+        WhirlwindTrack &w = g_whirl;
+        if (w.command != command)
+        {
+            w = WhirlwindTrack{};
+            w.command = command;
+        }
+        if (!active && !w.active)
+            return; // (idle: the command is called while no grab runs)
+        constexpr float kDeg = 57.29578f;
+        const float dot = std::fabs(w.q[0] * q[0] + w.q[1] * q[1] + w.q[2] * q[2] + w.q[3] * q[3]);
+        const float turn = 2.0f * std::acos(std::fmin(1.0f, dot));
+        if (w.stage == 3)
+        {
+            w.spinTurn += turn;
+            w.spinTime += dt;
+            ++w.spinCalls;
+        }
+        else if (w.stage == 4)
+        {
+            w.throwTurn += turn;
+            w.throwTime += dt;
+            ++w.throwCalls;
+        }
+        const uint64_t tick = runtime->eeScheduler().currentVSyncTick();
+        if (stage != w.stage && active)
+        {
+            std::fprintf(stderr, "[tf] whirlwind: stage %d -> %d (rate %d, vsync %llu) cyclonus (%.2f, %.2f, %.2f) player (%.2f, %.2f, %.2f)\n",
+                         w.stage, stage, g_levelRate == 0 ? 30 : g_levelRate, static_cast<unsigned long long>(tick), cpos[0], cpos[1], cpos[2],
+                         ppos[0], ppos[1], ppos[2]);
+            if (stage == 5)
+            {
+                // the game's throw direction: his rotation applied to (1, 0, 1), normalised (0x52FCA0 stage 4)
+                const float x = q[0], y = q[1], z = q[2], s = q[3];
+                const float vx = 1.0f, vy = 0.0f, vz = 1.0f;
+                const float tx = 2.0f * (y * vz - z * vy), ty = 2.0f * (z * vx - x * vz), tz = 2.0f * (x * vy - y * vx);
+                float dx = vx + s * tx + (y * tz - z * ty), dy = vy + s * ty + (z * tx - x * tz), dz = vz + s * tz + (x * ty - y * tx);
+                const float n = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (n > 0.0f)
+                    dx /= n, dy /= n, dz /= n;
+                std::fprintf(stderr, "[tf] whirlwind: thrown - spin %.0f deg in %.3f s (%d calls, %.0f deg/s), throw %.0f deg in %.3f s"
+                                     " (%d calls, %.0f deg/s); throw direction (%.3f, %.3f, %.3f), heading %.1f deg\n",
+                             w.spinTurn * kDeg, w.spinTime, w.spinCalls, w.spinTime > 0.0f ? w.spinTurn * kDeg / w.spinTime : 0.0f,
+                             w.throwTurn * kDeg, w.throwTime, w.throwCalls, w.throwTime > 0.0f ? w.throwTurn * kDeg / w.throwTime : 0.0f,
+                             dx, dy, dz, std::atan2(dy, dx) * kDeg);
+            }
+            w.stage = stage;
+        }
+        if (w.active && !active)
+        {
+            const float dx = ppos[0] - cpos[0], dy = ppos[1] - cpos[1];
+            std::fprintf(stderr, "[tf] whirlwind: done (vsync %llu) player %s: %.2f units away, %.2f below him\n",
+                         static_cast<unsigned long long>(tick), havePlayer ? "seen" : "not seen", std::sqrt(dx * dx + dy * dy),
+                         cpos[2] - ppos[2]);
+            w = WhirlwindTrack{};
+            w.command = command;
+            w.follow = 0.0f;
+            w.player = target;
+            std::memcpy(w.roof, cpos, sizeof(w.roof));
+            w.lowest = ppos[2];
+            return;
+        }
+        w.active = active;
+        std::memcpy(w.q, q, sizeof(w.q));
+    }
+    // (TF_WHIRL_LOG) After a grab, once a frame (the command is no longer called): where the thrown player is 6 game
+    // seconds on.
+    void whirlwindFollow(const uint8_t *rdram)
+    {
+        WhirlwindTrack &w = g_whirl;
+        if (w.follow < 0.0f)
+            return;
+        float ppos[3] = {};
+        if (!readActorPose(rdram, w.player, ppos, nullptr))
+            return;
+        w.follow += g_levelFramePeriod > 0.0f ? g_levelFramePeriod : 1.0f / 30.0f;
+        w.lowest = std::fmin(w.lowest, ppos[2]);
+        if (w.follow < 6.0f)
+            return;
+        const float dx = ppos[0] - w.roof[0], dy = ppos[1] - w.roof[1];
+        const bool off = w.roof[2] - ppos[2] > 8.0f;
+        std::fprintf(stderr, "[tf] whirlwind: landed (6 s on) player (%.2f, %.2f, %.2f): %.2f units from where he stood, %.2f below him"
+                             " (lowest %.2f below) - %s\n",
+                     ppos[0], ppos[1], ppos[2], std::sqrt(dx * dx + dy * dy), w.roof[2] - ppos[2], w.roof[2] - w.lowest,
+                     off ? "THROWN OFF" : "STILL ON TOP");
+        w.follow = -1.0f;
     }
 
     // The controller turns its model toward the way it goes by a share every frame (+0x1F0,
@@ -6039,6 +6189,8 @@ namespace
         }
         takeSettings(rdram, ctx, runtime);
         setFrameWords(rdram, ctx, runtime);
+        if (g_whirlwindUpdate)
+            whirlwindFollow(rdram); // (TF_WHIRL_LOG)
         setTreeFade(rdram, true);
         stepEffectsTick(true);
         if (g_frameRate > 30 && playrec::keyPresses(kKeyF4, ps2_host_input::takeKeyPresses(kKeyF4)) > 0) // (N12 b)
@@ -11770,6 +11922,11 @@ namespace
             if (const char *e = std::getenv("TF_CAM_BOOM_LOG"); e && *e && *e != '0')
                 g_camBoomLog = 3000;
             flight_recorder::install(runtime);
+            // (TODO 463) Cyclonus' whirlwind turns at the level's rate (on; TF_CYCLONUS_SPIN=0 off) and its log (TF_WHIRL_LOG=1).
+            g_cyclonusSpinAtRate = !(std::getenv("TF_CYCLONUS_SPIN") && *std::getenv("TF_CYCLONUS_SPIN") == '0');
+            if (const char *e = std::getenv("TF_WHIRL_LOG"); e && *e && *e != '0' &&
+                (g_whirlwindUpdate = runtime.lookupFunction(kWhirlwindUpdate)) != nullptr)
+                runtime.registerFunction(kWhirlwindUpdate, whirlwindLogged);
             if ((g_camRelease || flight_recorder::enabled() || g_camBoomLog > 0) && (g_cameraBoom = runtime.lookupFunction(TF_GA(kCameraBoom))) != nullptr)
                 runtime.registerFunction(TF_GA(kCameraBoom), cameraBoomRelease);
             if (flight_recorder::enabled())
