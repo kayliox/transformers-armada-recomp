@@ -3168,11 +3168,20 @@ namespace
         // object (0x6CE438) and .sbss (0x6CE480): 0 in the executable, never addressed by the game.
         {0x006CE43Cu, 0x006CCD58u, PerFrame::Amount}, // 0.017453292: the spin's degrees a call, in radians
         {0x006CE440u, 0x006CCEB0u, PerFrame::Amount}, // 0.27925268: the throw's 16 degrees a call
+        // (TODO 468) Starscream's shoulder cannons (taNALCannonFireCommand::Update, 0x488B60) lift him a fixed height a
+        // call: 0.5 while the wind-up plays (an inline constant in the game, now this word) and 0.1 while they fire. The
+        // two words sit in the same gap, after the whirlwind's.
+        {0x006CE444u, 0u, PerFrame::Amount, 0.5f},    // 0.5: his rise a call in the wind-up
+        {0x006CE448u, 0x006CCDF8u, PerFrame::Amount}, // 0.1: his rise a call while the cannons fire
     };
     // (TODO 463) TF_CYCLONUS_SPIN=0: the whirlwind's two words keep the console's per-frame angles at every rate (as before:
     // at 144 he turns 4.8 times as fast). For comparisons.
     bool g_cyclonusSpinAtRate = true;
     constexpr uint32_t kWhirlwindWords[] = {0x006CE43Cu, 0x006CE440u};
+    // (TODO 468) TF_STARSCREAM_RISE=0: Starscream's cannon rise keeps the console's per-frame heights at every rate (as
+    // before: at 144 he rises 4.8 times as high). For comparisons.
+    bool g_starscreamRiseAtRate = true;
+    constexpr uint32_t kStarscreamRiseWords[] = {0x006CE444u, 0x006CE448u};
     // The physics smoothing of every body (0x1B3AE0) keeps s = (s + c p) d with c = 0.1 and
     // d = 1/1.1, a share of 1 - d a frame (and the orientation's normalise(q + c q') the same):
     // at R d^(30/R) and c = 1/d - 1, written together.
@@ -3543,6 +3552,8 @@ namespace
             }
             if (!g_cyclonusSpinAtRate && (w.address == kWhirlwindWords[0] || w.address == kWhirlwindWords[1]))
                 value = atThirty;
+            if (!g_starscreamRiseAtRate && (w.address == kStarscreamRiseWords[0] || w.address == kStarscreamRiseWords[1]))
+                value = atThirty;
             write(w.address, value);
         }
         if (g_levelRate == 0)
@@ -3704,6 +3715,288 @@ namespace
                      ppos[0], ppos[1], ppos[2], std::sqrt(dx * dx + dy * dy), w.roof[2] - ppos[2], w.roof[2] - w.lowest,
                      off ? "THROWN OFF" : "STILL ON TOP");
         w.follow = -1.0f;
+    }
+
+    // (TODO 468 / 469) TF_FIRE_LOG=1: a test aid. Starscream's shoulder cannons (taNALCannonFireCommand::Update, 0x488B60):
+    // each state change (and four times a game second while it runs) with how far he has risen since the command began,
+    // his facing and his two cannons' aim (their aim points, taActorWeapon +0x10) against the way to the player; and every
+    // shot an enemy makes (taWeaponBase2::InitialiseProjectileForFiring, 0x3CF340, called for each projectile any weapon
+    // fires): the game time, the weapon, its creature and the creature's class (vtable), a line each, plus who asked for it
+    // (the AI's taActorWeapon::Fire / UnFire calls, 0x2E46C0 / 0x2E4620, counted by return address, a summary every 5
+    // game seconds). The game time is advanced once a frame by the level's frame time.
+    bool g_fireLog = false;
+    double g_fireLogTime = 0.0;
+    constexpr uint32_t kNalCannonUpdate = TF_GA(0x00488B60u);
+    constexpr uint32_t kProjectileForFiring = TF_GA(0x003CF340u);
+    constexpr uint32_t kActorWeaponFire = TF_GA(0x002E46C0u);
+    constexpr uint32_t kActorWeaponUnFire = TF_GA(0x002E4620u);
+    PS2Runtime::RecompiledFunction g_nalUpdate = nullptr, g_projectileForFiring = nullptr, g_actorWeaponFire = nullptr,
+                                   g_actorWeaponUnFire = nullptr;
+    uint32_t fireLogWord(const uint8_t *rdram, uint32_t a)
+    {
+        uint32_t v = 0u;
+        if (a >= 0x00100000u && a < PS2_RAM_SIZE - 4u)
+            std::memcpy(&v, rdram + a, 4);
+        return v;
+    }
+    // The player's actor (taPlayerManager 0x6CF498: its first player's creature, the creature's actor at +0x54), else 0.
+    uint32_t fireLogPlayer(const uint8_t *rdram, uint32_t *creatureOut = nullptr)
+    {
+        const uint32_t manager = fireLogWord(rdram, 0x006CF498u);
+        const uint32_t node = manager ? fireLogWord(rdram, manager + 8u) : 0u;
+        if (!node || node == manager + 4u)
+            return 0u;
+        const uint32_t player = fireLogWord(rdram, node + 8u);
+        const uint32_t creature = player ? fireLogWord(rdram, player + 8u) : 0u;
+        if (creatureOut)
+            *creatureOut = creature;
+        return creature ? fireLogWord(rdram, creature + 0x54u) : 0u;
+    }
+    // The heading (degrees, about z) of a quaternion's x axis (the actor's forward) and of a direction.
+    float fireLogHeading(const float q[4])
+    {
+        const float x = q[0], y = q[1], z = q[2], w = q[3];
+        const float fx = 1.0f - 2.0f * (y * y + z * z), fy = 2.0f * (x * y + w * z);
+        return std::atan2(fy, fx) * 57.29578f;
+    }
+    float fireLogWrap(float d)
+    {
+        while (d > 180.0f)
+            d -= 360.0f;
+        while (d < -180.0f)
+            d += 360.0f;
+        return d;
+    }
+    struct NalTrack
+    {
+        uint32_t command = 0u, actor = 0u;
+        int state = -1;
+        float z0 = 0.0f, peak = 0.0f;
+        double t0 = 0.0, nextSample = 0.0;
+        int calls = 0;
+    };
+    NalTrack g_nal;
+    void nalLogLine(const uint8_t *rdram, const char *what, int from, int to, const float pos[3], const float q[4])
+    {
+        const uint32_t player = fireLogPlayer(rdram);
+        float ppos[3] = {};
+        const bool havePlayer = player && readActorPose(rdram, player, ppos, nullptr);
+        const float toPlayer = std::atan2(ppos[1] - pos[1], ppos[0] - pos[0]) * 57.29578f;
+        const float facing = fireLogHeading(q);
+        char aims[160] = "";
+        int n = 0;
+        for (uint32_t slot : {0x1E0u, 0x1E4u})
+        {
+            const uint32_t weapon = fireLogWord(rdram, g_nal.actor + slot);
+            float aim[3] = {};
+            if (weapon >= 0x00100000u && weapon < PS2_RAM_SIZE - 0x20u)
+                std::memcpy(aim, rdram + weapon + 0x10u, 12);
+            const float dx = aim[0] - pos[0], dy = aim[1] - pos[1], dz = aim[2] - pos[2];
+            const float h = std::sqrt(dx * dx + dy * dy);
+            n += std::snprintf(aims + n, sizeof(aims) - n, " cannon%u aim %.0f deg off the player, %.0f deg up;", slot == 0x1E0u ? 1u : 2u,
+                               fireLogWrap(std::atan2(dy, dx) * 57.29578f - toPlayer), std::atan2(dz, h) * 57.29578f);
+        }
+        const float pdx = ppos[0] - pos[0], pdy = ppos[1] - pos[1];
+        std::fprintf(stderr, "[tf] cannons: %s %d -> %d at %.3f s (rate %d, %d calls): risen %.2f (peak %.2f); starscream (%.1f, %.1f, %.1f)"
+                             " player %s (%.1f, %.1f, %.1f) %.1f away, %.1f below him; facing %.0f deg off the player;%s\n",
+                     what, from, to, g_fireLogTime - g_nal.t0, g_levelRate == 0 ? 30 : g_levelRate, g_nal.calls, pos[2] - g_nal.z0, g_nal.peak,
+                     pos[0], pos[1], pos[2], havePlayer ? "seen" : "not seen", ppos[0], ppos[1], ppos[2], std::sqrt(pdx * pdx + pdy * pdy),
+                     pos[2] - ppos[2], fireLogWrap(facing - toPlayer), aims);
+    }
+    void nalCannonLogged(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t command = getRegU32(ctx, 4);
+        g_nalUpdate(rdram, ctx, runtime);
+        if (command < 0x00100000u || command >= PS2_RAM_SIZE - 0x30u)
+            return;
+        int32_t state = 0;
+        std::memcpy(&state, rdram + command + 0x0Cu, 4);
+        const bool active = rdram[command + 0x15u] != 0u; // taNALCannonFireCommand +0x15: running
+        const uint32_t actor = fireLogWord(rdram, command + 0x08u);
+        float pos[3] = {}, q[4] = {};
+        if (!readActorPose(rdram, actor, pos, q))
+            return;
+        NalTrack &t = g_nal;
+        if (t.state < 0 || t.command != command)
+        {
+            if (!active)
+                return; // (idle: called while no attack runs)
+            t = NalTrack{};
+            t.command = command;
+            t.actor = actor;
+            t.z0 = pos[2];
+            t.t0 = g_fireLogTime;
+            t.nextSample = g_fireLogTime + 0.25;
+            t.state = 0;
+            nalLogLine(rdram, "begins", -1, state, pos, q);
+        }
+        ++t.calls;
+        t.peak = std::fmax(t.peak, pos[2] - t.z0);
+        if (!active)
+        {
+            nalLogLine(rdram, "ends", t.state, state, pos, q);
+            t = NalTrack{};
+            return;
+        }
+        if (state != t.state)
+        {
+            nalLogLine(rdram, "state", t.state, state, pos, q);
+            t.state = state;
+        }
+        else if (g_fireLogTime >= t.nextSample)
+            nalLogLine(rdram, "in state", state, state, pos, q);
+        if (g_fireLogTime >= t.nextSample)
+            t.nextSample = g_fireLogTime + 0.25;
+    }
+    // Every projectile: taWeaponBase2::InitialiseProjectileForFiring(weapon a0, projectile a1). weapon +0x10: its creature
+    // (taCreatureBase; +0x24 its actor). The player's own shots are left out.
+    uint32_t g_fireAskRa = 0u; // the last taActorWeapon::Fire / UnFire caller (the AI's site; top bit: UnFire), for its shot
+    void projectileLogged(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t weapon = getRegU32(ctx, 4), projectile = getRegU32(ctx, 5), ra = getRegU32(ctx, 31);
+        g_projectileForFiring(rdram, ctx, runtime);
+        const uint32_t creature = fireLogWord(rdram, weapon + 0x10u);
+        const uint32_t actor = creature ? fireLogWord(rdram, creature + 0x24u) : 0u;
+        uint32_t playerCreature = 0u;
+        const uint32_t player = fireLogPlayer(rdram, &playerCreature);
+        if (!projectile || (playerCreature && creature == playerCreature) || (player && actor == player))
+            return;
+        // (TF_STARSCREAM_SHIP=1, a test aid) Starscream's creature (taCreatureBossStarscream, vtable 0x6C0CC0) +0x148 is set in
+        // Antarctica (episode 1) and keeps his AI from the cannon attack (command 0x1E), which only his starship fight uses;
+        // cleared at his first shot, the Antarctica fight runs the starship's AI (the test states cannot reach the ship's).
+        static const char shipAi = std::getenv("TF_STARSCREAM_SHIP") ? *std::getenv("TF_STARSCREAM_SHIP") : '0';
+        if ((shipAi == '1' || shipAi == '2') && fireLogWord(rdram, creature) == 0x006C0CC0u && rdram[creature + 0x148u] != 0u)
+        {
+            rdram[creature + 0x148u] = 0u;
+            // (=2: also as after two knock-downs, taActorBossStarscream +0x138: his cannon attack then rises while it fires)
+            if (shipAi == '2')
+            {
+                const int32_t two = 2;
+                if (actor >= 0x00100000u && actor < PS2_RAM_SIZE - 0x140u)
+                    std::memcpy(rdram + actor + 0x138u, &two, 4);
+            }
+            std::fprintf(stderr, "[tf] TF_STARSCREAM_SHIP: Starscream (creature %08x) fights as on the starship\n", creature);
+        }
+        float pos[3] = {}, ppos[3] = {};
+        const bool here = readActorPose(rdram, actor, pos, nullptr);
+        const bool havePlayer = player && readActorPose(rdram, player, ppos, nullptr);
+        const float dx = ppos[0] - pos[0], dy = ppos[1] - pos[1], dz = ppos[2] - pos[2];
+        std::fprintf(stderr, "[tf] shot: t %.4f rate %d weapon %08x vt %08x creature %08x vt %08x actor %08x from %08x asked %08x dist %.1f\n",
+                     g_fireLogTime, g_levelRate == 0 ? 30 : g_levelRate, weapon, fireLogWord(rdram, weapon), creature,
+                     fireLogWord(rdram, creature), actor, ra, g_fireAskRa, here && havePlayer ? std::sqrt(dx * dx + dy * dy + dz * dz) : -1.0f);
+    }
+    // The AI's requests: taActorWeapon::Fire / UnFire, counted by caller (return address) and the result.
+    struct FireAsk
+    {
+        unsigned calls = 0u, yes = 0u;
+    };
+    std::map<uint64_t, FireAsk> g_fireAsks; // key: (kind << 32) | ra
+    double g_fireAskNext = 5.0;
+    void fireAskSummary()
+    {
+        if (g_fireLogTime < g_fireAskNext)
+            return;
+        g_fireAskNext = g_fireLogTime + 5.0;
+        for (const auto &[key, a] : g_fireAsks)
+            std::fprintf(stderr, "[tf] fire asks: t %.1f rate %d %s from %08x: %u calls, %u true\n", g_fireLogTime,
+                         g_levelRate == 0 ? 30 : g_levelRate, (key >> 32) ? "UnFire" : "Fire", static_cast<uint32_t>(key), a.calls, a.yes);
+        g_fireAsks.clear();
+    }
+    void actorWeaponFireLogged(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ra = getRegU32(ctx, 31);
+        g_fireAskRa = ra;
+        g_actorWeaponFire(rdram, ctx, runtime);
+        FireAsk &a = g_fireAsks[ra];
+        ++a.calls;
+        if ((getRegU32(ctx, 2) & 0xFFu) != 0u)
+            ++a.yes;
+    }
+    void actorWeaponUnFireLogged(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ra = getRegU32(ctx, 31);
+        g_fireAskRa = ra | 0x80000000u;
+        g_actorWeaponUnFire(rdram, ctx, runtime);
+        ++g_fireAsks[(1ull << 32) | ra].calls;
+    }
+    // (TODO 469) The enemies' fire rate. Their attack commands (taAttackLooping, taAttackSimpleGun and the others
+    // below) are state machines that go one state a call (the member pointer `step`): wait for the
+    // weapon, start the shot's animation, wait for its trigger time, fire, wait for the animation, check the direction,
+    // back to the start. Most of those states hand on at once, so on the console each costs a frame, a 30th of a second:
+    // a grunt's shot cycle is its animation's time plus about four frames (0.13 s), and the simple gun's two-shot burst
+    // has no animation at all (four frames between its shots). At R a frame is 1/R: at 144 the same cycle loses about
+    // 0.1 s and a burst's shots come 0.03 s apart (measured: the medium grunt's cycle 0.9 s at 30, 0.8 s at 144; bursts
+    // down to 0.028 s). Now, after a call that changed the state, the command is not called again until a console
+    // frame's time has gathered (then with all of it, so its timers lose nothing), as the console calls it. Inside a
+    // state (a turn, a wait) it still runs every frame. At 30 nothing changes. TF_ENEMY_FIRE_PACE=0: as before.
+    bool g_enemyFirePace = true;
+    struct HeldCommand
+    {
+        uint32_t update, stepOffset;
+    };
+    constexpr HeldCommand kHeldCommands[] = {
+        {0x002DD1C0u, 0x50u},         // taAttackLooping::Update (the grunts' looping attack)
+        {0x002DDD30u, 0x1Cu},         // taAttackSimpleGun::Update (bursts of a few shots)
+        {0x002DB980u, 0x1Cu},         // taAttackHeavyGruntMissile::Update
+        {0x002DB230u, 0x14u},         // taAttackArtilleryGuyMortar::Update
+        {0x002DA800u, 0x40u},         // taThrowGrenadeCommand::Update
+        {TF_GA(0x00581540u), 0x14u},  // taAttackShieldArmLasers::Update
+    };
+    PS2Runtime::RecompiledFunction g_heldOriginal[std::size(kHeldCommands)] = {};
+    struct CommandHold
+    {
+        bool holding = false;
+        float gathered = 0.0f;
+    };
+    std::unordered_map<uint32_t, CommandHold> g_commandHolds;
+    template <size_t I>
+    void commandHeld(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t command = getRegU32(ctx, 4);
+        const float dt = ctx->f[12];
+        // (ctx->pc is not the entry when the scheduler re-enters the function where it stopped: the original's own resume)
+        if (!g_enemyFirePace || g_levelRate == 0 || !(dt > 0.0f) || ctx->pc != kHeldCommands[I].update ||
+            command < 0x00100000u || command >= PS2_RAM_SIZE - 0x60u)
+        {
+            g_heldOriginal[I](rdram, ctx, runtime);
+            return;
+        }
+        CommandHold &h = g_commandHolds[command];
+        if (h.holding)
+        {
+            // a console frame (the level's own when it is measured, else a 30th), to the nearest of this rate's frames
+            const float console = g_consoleFramePeriod > 0.0f ? g_consoleFramePeriod : 1.0f / 30.0f;
+            h.gathered += dt;
+            if (h.gathered < console - 0.5f * dt)
+            {
+                ctx->pc = getRegU32(ctx, 31); // (not this frame)
+                return;
+            }
+            ctx->f[12] = h.gathered;
+            h.holding = false;
+        }
+        uint8_t before[12];
+        std::memcpy(before, rdram + command + kHeldCommands[I].stepOffset, 12);
+        g_heldOriginal[I](rdram, ctx, runtime);
+        if (std::memcmp(before, rdram + command + kHeldCommands[I].stepOffset, 12) != 0)
+        {
+            h.holding = true;
+            h.gathered = 0.0f;
+        }
+    }
+    template <size_t... I>
+    void installCommandHolds(PS2Runtime &runtime, std::index_sequence<I...>)
+    {
+        ((g_heldOriginal[I] = runtime.lookupFunction(kHeldCommands[I].update),
+          g_heldOriginal[I] ? (runtime.registerFunction(kHeldCommands[I].update, commandHeld<I>), 0) : 0),
+         ...);
+    }
+    void fireLogFrame()
+    {
+        if (!g_fireLog)
+            return;
+        g_fireLogTime += g_levelFramePeriod > 0.0f ? g_levelFramePeriod : 1.0 / 30.0;
+        fireAskSummary();
     }
 
     // The controller turns its model toward the way it goes by a share every frame (+0x1F0,
@@ -4337,6 +4630,7 @@ namespace
         g_airborneSeen = {};
         g_turnShares.clear();
         g_cooldowns.clear();
+        g_commandHolds.clear(); // (TODO 469)
         g_movedBodies.clear();
         g_carsPhase = g_levelRate != 0 ? g_levelRate - 30 : 0; // (the first frame steps)
         g_carsMovedOn = false;
@@ -6191,6 +6485,7 @@ namespace
         setFrameWords(rdram, ctx, runtime);
         if (g_whirlwindUpdate)
             whirlwindFollow(rdram); // (TF_WHIRL_LOG)
+        fireLogFrame(); // (TF_FIRE_LOG)
         setTreeFade(rdram, true);
         stepEffectsTick(true);
         if (g_frameRate > 30 && playrec::keyPresses(kKeyF4, ps2_host_input::takeKeyPresses(kKeyF4)) > 0) // (N12 b)
@@ -11927,6 +12222,28 @@ namespace
             if (const char *e = std::getenv("TF_WHIRL_LOG"); e && *e && *e != '0' &&
                 (g_whirlwindUpdate = runtime.lookupFunction(kWhirlwindUpdate)) != nullptr)
                 runtime.registerFunction(kWhirlwindUpdate, whirlwindLogged);
+            // (TODO 468) Starscream's cannon rise at the level's rate (on; TF_STARSCREAM_RISE=0 off), and (TODO 468 / 469) the
+            // test aid TF_FIRE_LOG=1: his cannon attack and every enemy shot logged.
+            g_starscreamRiseAtRate = !(std::getenv("TF_STARSCREAM_RISE") && *std::getenv("TF_STARSCREAM_RISE") == '0');
+            // (TODO 469) The enemies' attack commands change state at the console's pace (on; TF_ENEMY_FIRE_PACE=0 off).
+            g_enemyFirePace = !(std::getenv("TF_ENEMY_FIRE_PACE") && *std::getenv("TF_ENEMY_FIRE_PACE") == '0');
+            if (g_enemyFirePace)
+                installCommandHolds(runtime, std::make_index_sequence<std::size(kHeldCommands)>{});
+            else
+                std::fprintf(stderr, "[tf] TF_ENEMY_FIRE_PACE=0: the enemies' attack commands change state every frame, as the game does (TODO 469)\n");
+            if (const char *e = std::getenv("TF_FIRE_LOG"); e && *e && *e != '0')
+            {
+                g_fireLog = true;
+                if ((g_nalUpdate = runtime.lookupFunction(kNalCannonUpdate)) != nullptr)
+                    runtime.registerFunction(kNalCannonUpdate, nalCannonLogged);
+                if ((g_projectileForFiring = runtime.lookupFunction(kProjectileForFiring)) != nullptr)
+                    runtime.registerFunction(kProjectileForFiring, projectileLogged);
+                if ((g_actorWeaponFire = runtime.lookupFunction(kActorWeaponFire)) != nullptr)
+                    runtime.registerFunction(kActorWeaponFire, actorWeaponFireLogged);
+                if ((g_actorWeaponUnFire = runtime.lookupFunction(kActorWeaponUnFire)) != nullptr)
+                    runtime.registerFunction(kActorWeaponUnFire, actorWeaponUnFireLogged);
+                std::fprintf(stderr, "[tf] TF_FIRE_LOG: Starscream's cannons and every enemy shot logged\n");
+            }
             if ((g_camRelease || flight_recorder::enabled() || g_camBoomLog > 0) && (g_cameraBoom = runtime.lookupFunction(TF_GA(kCameraBoom))) != nullptr)
                 runtime.registerFunction(TF_GA(kCameraBoom), cameraBoomRelease);
             if (flight_recorder::enabled())

@@ -550,3 +550,30 @@ The block `0x6CD2A0`..`0x6CD2FC` is full and `0x6CD300` on belongs to the C runt
 the two words sit in `0x6CE43C`..`0x6CE47C`: the gap between `.sdata`'s last object (`0x6CE438`, a float of
 `taSidekickStateRagdoll`) and `.sbss` (`0x6CE480`). 0 in the ELF, no gp-relative or lui-formed access in the code,
 not cleared by crt0 (which starts at `0x6CE480`).
+
+## Added later: Starscream's shoulder cannons (TODO 468, 2026-12-06)
+
+`0x488B60` (`taNALCannonFireCommand::Update`, his starship fight's cannon attack) lifts him a fixed height every call:
+`z += 0.5` in state 2 (the wind-up, until its animation is done: about 1.45 s) and `z += 0.1` in state 4 (the cannons
+firing, after two knock-downs, for the attack's strafe time). His gravity is off for the whole attack, so the height
+stays until it ends. At 144 he rose 70 units in the wind-up instead of the console's 14 and fired level from there, far
+over the player's head. The 0.5 is built inline (`lui $v0, 0x3F00` at `0x488D6C`, then `mtc1 $v0, $f3` at `0x488D84`):
+only the `mtc1` is replaced by a load; `$v0` is not read again before it is next written (`0x488DA8`).
+
+| Site | Was | Now | Free word | Value at 30 (const @) | Kind |
+|---|---|---|---|---|---|
+| `0x488D84` | `44821800` `mtc1 $v0, $f3` | `C783B354` `lwc1 $f3, -0x4CAC($gp)` | `0x6CE444` | 0.5 (inline) | increment |
+| `0x488F94` | `C7839D08` `lwc1 $f3, -0x62F8($gp)` | `C783B358` `lwc1 $f3, -0x4CA8($gp)` | `0x6CE448` | 0.1 (`0x6CCDF8`) | increment |
+
+Both words sit in the same gap as the whirlwind's (0 in the ELF, never addressed by the game).
+
+## Added later: the enemies' attack commands (TODO 469, 2026-12-06)
+
+Not a constant: the grunts' and other enemies' attack commands (`taAttackLooping::Update` `0x2DD1C0`,
+`taAttackSimpleGun::Update` `0x2DDD30`, `taAttackHeavyGruntMissile` `0x2DB980`, `taAttackArtilleryGuyMortar` `0x2DB230`,
+`taThrowGrenadeCommand` `0x2DA800`, `taAttackShieldArmLasers` `0x581540`) are state machines that go one state a call
+(a member function pointer, `step`), and most states hand on at once: on the console each costs a 30th of a second, at
+R only 1/R. A grunt's shot cycle is its animation plus about four such frames; the simple gun's bursts have no
+animation, so their shots came four frames apart (0.13 s at 30, 0.028 s at 144). `overrides.cpp` wraps the six: after a
+call that changed `step`, the command is not called again until a console frame's time has gathered, then with all of
+it. TF_ENEMY_FIRE_PACE=0 turns it off.

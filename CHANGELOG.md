@@ -1,5 +1,15 @@
 # What's new
 
+## 1.0.3
+
+**Fixed**
+- F1 > Controls: Shift, Ctrl and Alt (left and right) can now be chosen for a game button, for example Left Shift for Transform. A key you choose is taken off any other button that had it, and the page tells you. The keys the game window keeps for itself (F1, F3, F6, F7, F8, F9, F11) are refused with a short note. Thanks to TheOldKingCole.
+- The Starship, Starscream's fight: his shoulder-cannon attack lifts him as high as at 30 frames a second. Above 60 he shot up far into the air and fired his cannons way over your head. Thanks to Venkai.
+- Enemies shoot at the same pace at every frame rate. Above 60 frames a second the shots of a burst came almost all at once and their steady fire was about a tenth faster. Thanks to Venkai.
+
+**Changed**
+- F1 > Saves: a PCSX2 or PS2 save put in the game's own memory card folders (saves\mc0 or mc1) instead of the import folder is now found and offered for import ("Found Mcd001.ps2 in mc0 ... Import it?"); the file itself is left where it is. Each card folder gets a short README that says where imports go. After an import the menu says to restart the game and has a "Restart the game" button: the running game keeps the memory card it read at the start, so it loads the imported save only after a restart. Thanks to kevddiaz.
+
 ## 1.0.2
 
 **New**

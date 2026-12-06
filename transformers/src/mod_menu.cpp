@@ -506,14 +506,63 @@ namespace mod_menu
             std::string error;
         };
         std::vector<Found> g_found;
+        // (TODO 467) Saves put in the game's own card folders (mc0, mc1) by mistake: offered for import from there.
+        std::vector<Found> g_stray;
         double g_scannedAt = -1.0;
         std::string g_saveMessage;
+        bool g_importedNeedsRestart = false; // (TODO 467) the running game read the card before the import
+        bool g_importRestarting = false;
+        std::string g_importRestartError;
+        const std::vector<Found> *g_confirmList = nullptr;
         size_t g_confirmFound = SIZE_MAX, g_confirmSave = 0;
 
         fs::path gameFolder() { return PS2Runtime::getIoPaths().elfDirectory; }
         // (TODO 279: saves\ of the new folder layout when it is there)
         fs::path savesFolder() { return install_layout::savesDir(gameFolder().parent_path() / "Saves"); }
         fs::path cardFolder() { return PS2Runtime::getIoPaths().mcRoot; }
+        // (TODO 467) Memory card 2's folder: beside card 1's, as the runtime names it (MemoryCard.cpp getMcRootPath):
+        // mc0 -> mc1, any other folder name -> <name>_slot1.
+        fs::path card2Folder()
+        {
+            const fs::path card = cardFolder().lexically_normal();
+            std::string leaf = card.filename().string();
+            std::transform(leaf.begin(), leaf.end(), leaf.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (leaf == "mc0")
+                return card.parent_path() / "mc1";
+            return card.parent_path() / (card.filename().string() + "_slot1");
+        }
+
+        // (TODO 467) Is this item in a card folder something a player put there to import? The card's own layout is
+        // one folder per save, named like "BASLUS-20668 TRANSFM"; save files (.ps2, .psu, .max, .psv) and other
+        // folders (a PCSX2 folder memory card, a save folder of another name) are not.
+        bool strayInCard(const fs::directory_entry &item)
+        {
+            std::error_code ec;
+            const std::string name = item.path().filename().string();
+            if (item.is_directory(ec))
+            {
+                // A PS2 save folder: "B" + region letter + 4-letter product code + "-" + 5 digits (+ the game's own text).
+                const bool saveFolder = name.size() >= 12 && name[0] == 'B' && name[6] == '-' &&
+                                        std::all_of(name.begin() + 7, name.begin() + 12, [](char c) { return c >= '0' && c <= '9'; });
+                return !saveFolder && !name.empty() && name[0] != '.';
+            }
+            std::string ext = item.path().extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return ext == ".ps2" || ext == ".psu" || ext == ".max" || ext == ".psv" || ext == ".mcd";
+        }
+
+        // (TODO 467) A short note in each card folder: these are the game's own cards, the import folder is elsewhere.
+        void writeCardReadme(const fs::path &card)
+        {
+            std::error_code ec;
+            if (!fs::is_directory(card, ec) || fs::exists(card / "README.txt", ec))
+                return;
+            std::ofstream(card / "README.txt")
+                << "This folder is one of the game's own memory cards. The game writes its saves here.\n"
+                   "To import a PCSX2 or PS2 save (.ps2 card, .psu, .max, .psv or a save folder), put it in:\n"
+                << savesFolder().string()
+                << "\nthen open the menu (F1), Saves, and press Import.\n";
+        }
 
         std::string stampNow()
         {
@@ -549,13 +598,31 @@ namespace mod_menu
             }
             std::sort(g_found.begin(), g_found.end(), [](const Found &a, const Found &b)
                       { return a.path < b.path; });
+            // (TODO 467) The game's own card folders: anything put there to import (read only; never moved).
+            g_stray.clear();
+            for (const fs::path &card : {cardFolder(), card2Folder()})
+            {
+                for (const auto &item : fs::directory_iterator(card, ec))
+                {
+                    if (!strayInCard(item))
+                        continue;
+                    Found f;
+                    f.path = item.path();
+                    f.saves = save_io::load(item.path(), f.error);
+                    g_stray.push_back(std::move(f));
+                }
+                ec.clear();
+                writeCardReadme(card);
+            }
+            std::sort(g_stray.begin(), g_stray.end(), [](const Found &a, const Found &b)
+                      { return a.path < b.path; });
             g_scannedAt = ImGui::GetTime();
             if (!fs::exists(savesFolder() / "README.txt", ec))
                 std::ofstream(savesFolder() / "README.txt")
                     << "Put Transformers saves here to import them in the mod menu (F1, Saves).\n"
                        "Read: .psu, .max, .psv, PCSX2 memory cards (.ps2) and save folders\n"
                        "(\"BASLUS-20668 TRANSFM\" is NTSC, \"BESLES-52388 TRANSFM\" is PAL: both work).\n"
-                       "Exports go to Exports\, and every import first copies the save it replaces to Backups\.\n";
+                       "Exports go to Exports\\, and every import first copies the save it replaces to Backups\\.\n";
         }
 
         // The save on the port's card now (its release's: the game does not read the other region's there).
@@ -591,8 +658,15 @@ namespace mod_menu
             if (!save_io::writeFolder(save_io::convert(save, save_io::kCardRegion), cardFolder(), error))
                 g_saveMessage = "Import failed: " + error;
             else
+            {
+                // (TODO 467) The running game read the memory card when it started and keeps what it read: it
+                // loads the imported save only after a restart (seen by a player: Continue Game kept the old save
+                // until the game was closed and started again).
                 g_saveMessage = std::string("Imported (") + save_io::regionName(save.region) +
-                                "). Open Continue Game; if it does not show, go back to the title screen or restart.";
+                                "). Restart the game to load it, then open Continue Game. Restart before you play on: the game's next save would replace it.";
+                g_importedNeedsRestart = true;
+                g_importRestartError.clear();
+            }
         }
 
         void exportSave(save_io::Region region, bool asFolder)
@@ -643,10 +717,107 @@ namespace mod_menu
             ImGui::TextDisabled("%s", note.empty() ? install_layout::savesDir(cardFolder()).string().c_str() : note.c_str());
         }
 
-        void drawSaves()
+        // One list of import candidates with an Import button per save. `where` = nullptr: the import folder's own
+        // files; else (TODO 467) files found in a card folder, each named with the card ("Found X in mc0 ...").
+        void foundList(const std::vector<Found> &list, const char *where)
+        {
+            for (size_t i = 0; i < list.size(); ++i)
+            {
+                const Found &f = list[i];
+                ImGui::PushID(where ? 100000 + static_cast<int>(i) : static_cast<int>(i));
+                if (where)
+                {
+                    const std::string card = f.path.parent_path().filename().string();
+                    if (f.saves.empty())
+                        ImGui::TextWrapped("Found %s in %s (the game's own card folder), but no Transformers save is in it.",
+                                           f.path.filename().string().c_str(), card.c_str());
+                    else
+                        ImGui::TextWrapped("Found %s in %s (the game's own card folder). Import it?",
+                                           f.path.filename().string().c_str(), card.c_str());
+                }
+                else
+                {
+                    ImGui::TextUnformatted(f.path.filename().string().c_str());
+                    if (f.saves.empty())
+                        ImGui::TextDisabled("    %s", f.error.c_str());
+                }
+                for (size_t k = 0; k < f.saves.size(); ++k)
+                {
+                    const save_io::Save &save = f.saves[k];
+                    ImGui::PushID(static_cast<int>(k));
+                    ImGui::Text("    %s", save_io::regionName(save.region));
+                    ImGui::SameLine();
+                    if (menu_style::smallButton("Import"))
+                    {
+                        g_confirmList = &list;
+                        g_confirmFound = i;
+                        g_confirmSave = k;
+                        ImGui::OpenPopup("Import this save?");
+                    }
+                    slotList(save);
+                    if (ImGui::BeginPopupModal("Import this save?", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+                    {
+                        ImGui::TextUnformatted("It replaces the save on the port's memory card.");
+                        ImGui::TextUnformatted("The current one is copied to Saves\\Backups first.");
+                        if (menu_style::button("Import", true))
+                        {
+                            if (g_confirmList && g_confirmFound < g_confirmList->size() &&
+                                g_confirmSave < (*g_confirmList)[g_confirmFound].saves.size())
+                                importSave((*g_confirmList)[g_confirmFound].saves[g_confirmSave]);
+                            ImGui::CloseCurrentPopup();
+                        }
+                        ImGui::SameLine();
+                        if (menu_style::button("Cancel"))
+                            ImGui::CloseCurrentPopup();
+                        ImGui::EndPopup();
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::PopID();
+            }
+        }
+
+        void drawSaves(PS2Runtime *runtime)
         {
             if (g_scannedAt < 0.0 || ImGui::GetTime() - g_scannedAt > 3.0)
                 scanSaves();
+            // (TODO 467, tests) TF_SAVES_IMPORT_TEST=<file or folder name>: presses Import (and the confirmation) once
+            // for that name's first save, in the import folder or a card folder; TF_SAVES_RESTART_TEST=1 then presses
+            // Restart the game (both switches are cleared first, so the restarted game does not do it again).
+            static bool importTested = false;
+            if (const char *name = std::getenv("TF_SAVES_IMPORT_TEST"); name && *name && !importTested)
+            {
+                importTested = true;
+                const Found *hit = nullptr;
+                for (const std::vector<Found> *list : {&g_found, &g_stray})
+                    for (const Found &f : *list)
+                        if (!hit && f.path.filename().string() == name && !f.saves.empty())
+                            hit = &f;
+                if (hit)
+                    importSave(hit->saves.front());
+                std::fprintf(stderr, "[mod menu] saves: test import of '%s' (%s): %s\n", name,
+                             hit ? hit->path.string().c_str() : "not found", g_saveMessage.c_str());
+                const char *restart = std::getenv("TF_SAVES_RESTART_TEST");
+                const bool restartAsked = restart && *restart == '1';
+                // (with a restart, the menu's own test switches too: the restarted game starts with the menu closed)
+                for (const char *var : {"TF_SAVES_IMPORT_TEST", "TF_SAVES_RESTART_TEST", "TF_MOD_MENU", "TF_MOD_MENU_TAB", "TF_MENU_SHOT"})
+                {
+                    if (!restartAsked && std::string_view(var).rfind("TF_SAVES_", 0) != 0)
+                        continue;
+#if defined(_WIN32)
+                    _putenv((std::string(var) + "=").c_str());
+#else
+                    unsetenv(var);
+#endif
+                }
+                if (restartAsked && g_importedNeedsRestart && runtime &&
+                    ps2_settings::detail::startAgain({}, g_importRestartError))
+                {
+                    std::fprintf(stderr, "[mod menu] saves: restart after an import\n");
+                    g_importRestarting = true;
+                    runtime->requestStop();
+                }
+            }
 
             menu_style::heading("On this port's memory card");
             save_io::Save current;
@@ -681,51 +852,37 @@ namespace mod_menu
             ImGui::SameLine();
             if (menu_style::smallButton("Refresh"))
                 scanSaves();
-            if (g_found.empty())
+            if (g_found.empty() && g_stray.empty())
                 ImGui::TextDisabled("Nothing here yet: put .psu, .max, .psv, .ps2 cards or save folders in it.");
-            for (size_t i = 0; i < g_found.size(); ++i)
-            {
-                const Found &f = g_found[i];
-                ImGui::PushID(static_cast<int>(i));
-                ImGui::TextUnformatted(f.path.filename().string().c_str());
-                if (f.saves.empty())
-                    ImGui::TextDisabled("    %s", f.error.c_str());
-                for (size_t k = 0; k < f.saves.size(); ++k)
-                {
-                    const save_io::Save &save = f.saves[k];
-                    ImGui::PushID(static_cast<int>(k));
-                    ImGui::Text("    %s", save_io::regionName(save.region));
-                    ImGui::SameLine();
-                    if (menu_style::smallButton("Import"))
-                    {
-                        g_confirmFound = i;
-                        g_confirmSave = k;
-                        ImGui::OpenPopup("Import this save?");
-                    }
-                    slotList(save);
-                    if (ImGui::BeginPopupModal("Import this save?", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
-                    {
-                        ImGui::TextUnformatted("It replaces the save on the port's memory card.");
-                        ImGui::TextUnformatted("The current one is copied to Saves\Backups first.");
-                        if (menu_style::button("Import", true))
-                        {
-                            if (g_confirmFound < g_found.size() && g_confirmSave < g_found[g_confirmFound].saves.size())
-                                importSave(g_found[g_confirmFound].saves[g_confirmSave]);
-                            ImGui::CloseCurrentPopup();
-                        }
-                        ImGui::SameLine();
-                        if (menu_style::button("Cancel"))
-                            ImGui::CloseCurrentPopup();
-                        ImGui::EndPopup();
-                    }
-                    ImGui::PopID();
-                }
-                ImGui::PopID();
-            }
+            else if (g_found.empty())
+                ImGui::TextDisabled("Nothing in this folder.");
+            foundList(g_found, nullptr);
+            // (TODO 467) A save put in the game's own card folder (mc0 / mc1) instead of the folder above.
+            foundList(g_stray, "Found");
             if (!g_saveMessage.empty())
             {
                 ImGui::Separator();
                 ImGui::TextWrapped("%s", g_saveMessage.c_str());
+            }
+            // (TODO 467) The running game keeps the card it read at the start: a restart loads the imported save.
+            if (g_importedNeedsRestart && runtime)
+            {
+                if (g_importRestarting)
+                    ImGui::TextDisabled("Restarting...");
+                else if (menu_style::button("Restart the game", true))
+                {
+                    g_importRestartError.clear();
+                    if (ps2_settings::detail::startAgain({}, g_importRestartError))
+                    {
+                        std::fprintf(stderr, "[mod menu] saves: restart after an import\n");
+                        g_importRestarting = true;
+                        runtime->requestStop();
+                    }
+                }
+                if (ImGui::IsItemHovered())
+                    menu_style::setHelp("Starts the game again at the title screen. Progress not saved in this session is lost.");
+                if (!g_importRestartError.empty())
+                    ImGui::TextWrapped("Restart failed: %s. Close the game and start it again.", g_importRestartError.c_str());
             }
         }
 
@@ -1133,11 +1290,83 @@ namespace mod_menu
                 std::fprintf(stderr, "[mod menu] keys: %s\n", g_overlaySet.c_str());
         }
 
+        // (TODO 465, issue #38) Shift, Ctrl and Alt for the capture. raylib numbers them 340-346, after KEY_KP_EQUAL, so the
+        // capture's scan (KEY_SPACE..KEY_KP_EQUAL) never saw them: Left Shift could not be bound by Change / Add, though the
+        // layout itself takes them (the default has LEFT_SHIFT, LEFT_CONTROL, RIGHT_SHIFT, LEFT_ALT). The Windows keys stay
+        // out. Left Ctrl is looked at last: AltGr comes as Left Ctrl + Right Alt together, and the player meant Right Alt.
+        const int kCaptureModifiers[] = {KEY_RIGHT_ALT, KEY_RIGHT_CONTROL, KEY_RIGHT_SHIFT, KEY_LEFT_ALT, KEY_LEFT_SHIFT, KEY_LEFT_CONTROL};
+
+        // (TODO 465) Keys the game window keeps for itself whatever the layout says: bound to a game button, every press would
+        // do both. The capture refuses them and says why (it keeps waiting for another key).
+        const char *reservedKey(int code)
+        {
+            switch (code)
+            {
+            case KEY_F1: return "opens this menu";
+            case KEY_F3: return "shows the frame rate";
+            case KEY_F6: return "saves a quick state";
+            case KEY_F7: return "switches the picture view";
+            case KEY_F8: return "starts photo mode";
+            case KEY_F9: return "loads the quick state";
+            case KEY_F11: return "switches full screen";
+            default: return nullptr;
+            }
+        }
+
+        std::string g_captureNote;      // (TODO 465) said under the rows: a refused key, or a key taken off another row
+        double g_captureNoteAt = -100.0; // when (ImGui's clock): shown for 10 s
+
+        // (TODO 465) The layout list without one key name ("Z,LEFT_SHIFT" without LEFT_SHIFT: "Z").
+        std::string listWithout(const std::string &list, const std::string &name)
+        {
+            std::string out;
+            for (size_t at = 0; at <= list.size();)
+            {
+                size_t end = list.find(',', at);
+                if (end == std::string::npos)
+                    end = list.size();
+                const std::string key = list.substr(at, end - at);
+                at = end + 1;
+                if (!key.empty() && key != name)
+                    out += (out.empty() ? "" : ",") + key;
+            }
+            return out;
+        }
+
         void drawControls()
         {
             ImGui::TextWrapped("Click Change, then press the key or mouse button, or turn the mouse wheel (Esc, the controller's Circle / B, or "
-                               "waiting 8 seconds, cancels). Add keeps the old ones too. Default puts that row back as it came; Clear empties it. "
+                               "waiting 8 seconds, cancels). Shift, Ctrl and Alt can be chosen too. A key moves: if another row had it, it is "
+                               "taken off there. Add keeps the old ones too. Default puts that row back as it came; Clear empties it. "
+                               "F1, F3, F6, F7, F8, F9 and F11 stay the game window's own keys. "
                                "WASD, the mouse and a gamepad work as before; this changes only the keyboard and mouse.");
+            // (TODO 465, test aid) TF_TEST_KEY_CAPTURE=<input>[:add] (the layout's name: triangle, l2, ...): the first time this
+            // table is drawn with the window in front, that row's Change (or Add) is clicked, as the player would. The key itself
+            // still has to come from the keyboard (a real key press: the test sends one).
+            static bool testCaptureTaken = false;
+            if (!testCaptureTaken && IsWindowFocused())
+            {
+                testCaptureTaken = true;
+                if (const char *e = std::getenv("TF_TEST_KEY_CAPTURE"); e && *e)
+                {
+                    std::string want = e;
+                    const bool add = want.size() > 4 && want.compare(want.size() - 4, 4, ":add") == 0;
+                    if (add)
+                        want.resize(want.size() - 4);
+                    for (int i = 0; i < static_cast<int>(sizeof(kControls) / sizeof(kControls[0])); ++i)
+                        if (want == kControls[i].input)
+                        {
+                            g_capturing = i;
+                            g_captureAdd = add;
+                            g_captureArmed = false;
+                            g_captureAt = ImGui::GetTime();
+                            std::fprintf(stderr, "[mod menu] keys: waiting for a key for '%s' (%s, TF_TEST_KEY_CAPTURE)\n", kControls[i].label,
+                                         add ? "Add" : "Change");
+                        }
+                    if (g_capturing < 0)
+                        std::fprintf(stderr, "[mod menu] keys: TF_TEST_KEY_CAPTURE: no row '%s'\n", want.c_str());
+                }
+            }
             const std::string layout = ps2_host_input::keyBindings();
             // (TODO 431) A capture ends by itself after 8 s, Esc's every press cancels it (the per-picture count: raylib's own read
             // saw only the last ~1 ms), and it shows on its own row too (the line above scrolls away with the page).
@@ -1162,6 +1391,13 @@ namespace mod_menu
                         if (g_captureArmed && code < 0)
                             code = key;
                     }
+                for (const int key : kCaptureModifiers) // (TODO 465, issue #38: Shift, Ctrl and Alt too)
+                    if (IsKeyDown(key))
+                    {
+                        anyHeld = true;
+                        if (g_captureArmed && code < 0)
+                            code = key;
+                    }
                 for (int b = MOUSE_BUTTON_LEFT; b <= MOUSE_BUTTON_EXTRA; ++b)
                     if (IsMouseButtonDown(b))
                     {
@@ -1180,18 +1416,49 @@ namespace mod_menu
                     g_capturing = -1;
                     g_captureEndedAt = ImGui::GetTime();
                 }
+                else if (const char *why = code > 0 ? reservedKey(code) : nullptr)
+                {
+                    // (TODO 465) not taken; the capture goes on (armed again once the key is let go)
+                    const std::string name = ps2_host_input::keyName(code);
+                    if (g_captureNote.rfind(name + " ", 0) != 0 || ImGui::GetTime() - g_captureNoteAt > 1.0)
+                        std::fprintf(stderr, "[mod menu] keys: %s refused for '%s' (it %s)\n", name.c_str(), kControls[g_capturing].label, why);
+                    g_captureNote = name + " cannot be used: it " + why + ". Press another key.";
+                    g_captureNoteAt = ImGui::GetTime();
+                    g_captureArmed = false;
+                }
                 else if (code > 0)
                 {
                     const std::string input = kControls[g_capturing].input;
                     std::string list = g_captureAdd ? listFor(layout, input) : "";
                     const std::string name = ps2_host_input::keyName(code);
-                    if (list.find(name) == std::string::npos)
+                    if (listWithout(list, name) == list)
                         list += (list.empty() ? "" : ",") + name;
+                    // (TODO 465) One key, one game button: the rows that had it lose it (Left Shift to Transform takes it off
+                    // L2, which has it by default; else every press would also use the Mini-Con), and the page says so.
+                    std::string movedFrom;
+                    for (const ControlRow &c : kControls)
+                    {
+                        if (input == c.input)
+                            continue;
+                        const std::string other = listFor(layout, c.input), without = listWithout(other, name);
+                        if (without == other)
+                            continue;
+                        setList(c.input, without);
+                        movedFrom += (movedFrom.empty() ? "" : ", ") + std::string(c.label);
+                        std::fprintf(stderr, "[mod menu] keys: %s taken off '%s' (now %s)\n", name.c_str(), c.label,
+                                     without.empty() ? "-" : without.c_str());
+                    }
                     setList(input, list);
                     std::fprintf(stderr, "[mod menu] keys: '%s' is now %s\n", kControls[g_capturing].label, list.c_str());
+                    g_captureNote = movedFrom.empty() ? "" : name + " was taken off: " + movedFrom + ".";
+                    g_captureNoteAt = ImGui::GetTime();
                     g_capturing = -1;
                     g_captureEndedAt = ImGui::GetTime();
                 }
+            }
+            if (!g_captureNote.empty() && ImGui::GetTime() - g_captureNoteAt < 10.0)
+            {
+                ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f), "%s", g_captureNote.c_str());
             }
             if (ImGui::BeginTable("controls", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX))
             {
@@ -2621,7 +2888,7 @@ namespace mod_menu
         {
             pageHeading("Saves");
             if (!g_list)
-                drawSaves();
+                drawSaves(runtime);
             else
                 listItem("Open saves folder (button)");
             // (TODO 316) The save profile (an extension's: Normal / Cheats, save_profile.cpp); nothing without it.
