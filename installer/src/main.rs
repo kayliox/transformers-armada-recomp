@@ -2052,6 +2052,24 @@ fn program(exe: &str) -> PathBuf {
 }
 
 /// PATH as the registry has it now (programs installed meanwhile), plus what we had.
+/// (Windows) PATH as the registry has it now (Machine + User) first, then this process's own entries it lacks (a
+/// folder the starting program added), each folder once; then an installed Git's folder when none of them has git.
+#[cfg(windows)]
+fn refreshed_path(registry: &str, old: &str) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<&str> = Vec::new();
+    for d in registry.split(';').chain(old.split(';')) {
+        let key = d.trim().trim_end_matches('\\').to_ascii_lowercase();
+        if key.is_empty() || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        out.push(d.trim());
+    }
+    let path = out.join(";");
+    if has(&path, "git") { path } else { with_git_dir(&path) }
+}
+
 fn fresh_path(old: &str) -> String {
     let now = winapi::registry_path();
     if now.is_empty() { old.to_string() } else { format!("{now};{old}") }
@@ -2770,6 +2788,19 @@ impl App {
 }
 
 fn main() -> eframe::Result {
+    // (Windows) The PATH every program this one starts gets - the game, update.ps1, git - read again from the registry
+    // first: a process started before Git was installed (Explorer, or this setup's own window when the game's update
+    // starts it) keeps the PATH it had, without Git, and the game's update then stopped at "git is not recognized"
+    // (a fresh Windows 11, 1.0.5). Git installed where PATH does not name it is added too. Done once, at the start,
+    // before any thread runs.
+    #[cfg(windows)]
+    {
+        let old = std::env::var("PATH").unwrap_or_default();
+        let new = refreshed_path(&winapi::registry_path(), &old);
+        if new != old {
+            unsafe { std::env::set_var("PATH", new) };
+        }
+    }
     // Handle the launcher's entry points before creating a window or probing the GPU.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--prepare" || a == "--launch") {
@@ -3130,6 +3161,14 @@ mod hd_quality_tests {
         assert_eq!(names, ["fast", "balanced", "best"]);
         let setup = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup.ps1")).unwrap();
         assert!(setup.contains(r#"[ValidateSet("", "fast", "balanced", "best")][string]$HdQuality"#));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn refreshed_path_puts_the_registry_first_once() {
+        // (no git.exe in these made-up folders: an installed Git's folder may come first, so only the end is checked)
+        let p = refreshed_path(r"C:\A;C:\B\", r"c:\b;C:\Old;;C:\A\");
+        assert!(p == r"C:\A;C:\B\;C:\Old" || p.ends_with(r";C:\A;C:\B\;C:\Old"), "{p}");
     }
 
     #[test]

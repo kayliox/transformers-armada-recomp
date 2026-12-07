@@ -385,14 +385,63 @@ function Get-RefusedObjects([string[]]$Lines, [string[]]$Roots) {
 # file it meets, so a build stopped with several compiles under way needs a round for each (found by test: a third
 # file was named after the second); it stops with the file's name when a file it made again is refused again, or after
 # 24 rounds.
-function Invoke-HealingBuild([string[]]$Arguments, [string]$Root, [scriptblock]$Each) {
+# (one argument for a Windows command line: quoted, with its backslashes and quotes escaped, when it needs it)
+function ConvertTo-CommandLineArg([string]$Arg) {
+    if ($Arg -ne "" -and $Arg -notmatch '[\s"]') { return $Arg }
+    $sb = [Text.StringBuilder]::new('"')
+    $slashes = 0
+    foreach ($ch in $Arg.ToCharArray()) {
+        if ($ch -eq [char]'\') { $slashes++; continue }
+        if ($ch -eq [char]'"') { [void]$sb.Append('\', 2 * $slashes + 1).Append('"') }
+        else { if ($slashes) { [void]$sb.Append('\', $slashes) }; [void]$sb.Append($ch) }
+        $slashes = 0
+    }
+    if ($slashes) { [void]$sb.Append('\', 2 * $slashes) }
+    [void]$sb.Append('"')
+    $sb.ToString()
+}
+# cmake with its output given line by line to $OnLine, and $OnIdle called about once a second while it prints nothing
+# (the last files of the game compile and the link take minutes without a line: the time left keeps counting then).
+# Its exit code goes into $script:StreamExitCode; what the two script blocks return is this function's output.
+function Invoke-CMakeStream([string[]]$Arguments, [scriptblock]$OnLine, [scriptblock]$OnIdle) {
+    $exe = (Get-Command cmake -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $psi = [Diagnostics.ProcessStartInfo]::new($exe)
+    $psi.Arguments = (@($Arguments | ForEach-Object { ConvertTo-CommandLineArg $_ })) -join " "
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $psi.StandardOutputEncoding = [Console]::OutputEncoding    # (as PowerShell reads a program's output)
+    $psi.StandardErrorEncoding = [Console]::OutputEncoding
+    $psi.WorkingDirectory = (Get-Location).ProviderPath
+    $p = [Diagnostics.Process]::Start($psi)
+    try {
+        $readers = @($p.StandardOutput, $p.StandardError)
+        $reads = @($readers[0].ReadLineAsync(), $readers[1].ReadLineAsync())
+        $open = @($true, $true)
+        while ($open[0] -or $open[1]) {
+            $which = @(0, 1 | Where-Object { $open[$_] })
+            $i = [Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]@($which | ForEach-Object { $reads[$_] }), 1000)
+            if ($i -lt 0) { if ($OnIdle) { & $OnIdle }; continue }
+            $k = $which[$i]
+            $line = $reads[$k].Result
+            if ($null -eq $line) { $open[$k] = $false; continue }
+            $reads[$k] = $readers[$k].ReadLineAsync()
+            & $OnLine $line
+        }
+        $p.WaitForExit()
+        $script:StreamExitCode = $p.ExitCode
+    } finally { $p.Dispose() }
+}
+function Invoke-HealingBuild([string[]]$Arguments, [string]$Root, [scriptblock]$Each, [scriptblock]$Idle) {
     $healed = [Collections.Generic.List[string]]::new()
     for ($attempt = 1; ; $attempt++) {
         $lines = [Collections.Generic.List[string]]::new()
         $ErrorActionPreference = "Continue"
-        try { & cmake $Arguments 2>&1 | ForEach-Object { $line = "$_"; $lines.Add($line); & $Each $line } }
+        $script:StreamExitCode = -1
+        try { Invoke-CMakeStream $Arguments { param($line) $lines.Add($line); & $Each $line } $Idle }
         catch { $ErrorActionPreference = "Stop"; Assert-NotBlocked "cmake" -1 "$_"; throw }
-        $code = $LASTEXITCODE
+        $code = $script:StreamExitCode
         $ErrorActionPreference = "Stop"
         if ($code -eq 0) { return }
         $refused = Get-RefusedObjects $lines.ToArray() @($Root)
@@ -410,6 +459,16 @@ function Invoke-HealingBuild([string[]]$Arguments, [string]$Root, [scriptblock]$
     }
 }
 
+# (git where this PC has it, also when the PATH this script was given predates Git's install: tools\setup_common.ps1's
+# Add-GitToPath, the same few lines)
+if (-not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) {
+    $env:PATH = "$env:PATH;$([Environment]::GetEnvironmentVariable('Path', 'Machine'));$([Environment]::GetEnvironmentVariable('Path', 'User'))"
+    if (-not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) {
+        foreach ($base in @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Programs" }))) {
+            if ($base -and (Test-Path -LiteralPath (Join-Path $base "Git\cmd\git.exe"))) { $env:PATH = "$(Join-Path $base 'Git\cmd');$env:PATH"; break }
+        }
+    }
+}
 foreach ($tool in "cmake", $Py, "git") {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
         throw "$tool was not found on PATH. See README.md for the requirements."
@@ -982,56 +1041,214 @@ function Get-CompileForecast {
 
 # (configured at every build, as the tools above: a new source file - the game's or a generated
 # batch - must be in the project before this build, the build's own check adds it only to the next)
+# The files the build compiles, as the build system itself lists them: CMake's file API (the codemodel reply, asked for
+# with the query file before the configure) names every target the game and the launcher need - the libraries fetched
+# into the build (SDL3, Vulkan's helpers ...) as well as the runtime and the game - and every C/C++ source each one
+# compiles. The old forecast counted only the runtime's, the IOP's and the game's own folders: a first build compiled
+# 739 files where it said "about 469" (a fresh Windows 11 setup, 1.0.5). Which of them this build compiles again is
+# judged as before (object file missing or older than the source and what it includes); MSBuild decides for real. $null
+# when there is no reply (Get-CompileForecast is used then).
+function Get-CodemodelForecast {
+    $reply = Join-Path $Build ".cmake\api\v1\reply"
+    $index = Get-ChildItem -LiteralPath $reply -Filter "index-*.json" -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1
+    if (-not $index) { return $null }
+    $read = { param($name) [IO.File]::ReadAllText((Join-Path $reply $name)) | ConvertFrom-Json }
+    $cmRef = (& $read $index.Name).reply.'codemodel-v2'
+    if (-not $cmRef -or -not $cmRef.jsonFile) { return $null }
+    $cm = & $read $cmRef.jsonFile
+    $cfg = @($cm.configurations | Where-Object { $_.name -eq $Config }) + @($cm.configurations) | Select-Object -First 1
+    $srcRoot = $cm.paths.source
+    $byId = @{}
+    foreach ($t in $cfg.targets) { $byId[$t.id] = $t }
+    $queue = [Collections.Generic.Queue[object]]::new()
+    foreach ($t in $cfg.targets) { if ($t.name -in "TransformersRecomp", "tfa_launcher") { $queue.Enqueue($t.id) } }
+    if ($queue.Count -eq 0) { return $null }
+    $seen = @{}
+    $rt = Join-Path $Root "PS2Recomp\ps2xRuntime"
+    $iop = Join-Path $Root "PS2Recomp\ps2xIOP"
+    $tf = Join-Path $Root "transformers"
+    $gen = Join-Path $Work "generated"
+    $incDirs = @((Join-Path $rt "include"), (Join-Path $iop "include"), (Join-Path $rt "src\lib"), (Join-Path $tf "src"),
+                 (Join-Path $tf "decomp"), (Join-Path $tf "native_render")) + @($ForecastIncludeDirs)
+    $memo = @{}
+    $includeRe = [regex]'(?m)^\s*#\s*include\s*[<"]([^>"]+)[>"]'
+    function Newest([string]$path) {
+        if ($memo.ContainsKey($path)) { return $memo[$path] }
+        $t = [IO.File]::GetLastWriteTimeUtc($path)
+        $memo[$path] = $t
+        $dir = [IO.Path]::GetDirectoryName($path)
+        foreach ($m in $includeRe.Matches([IO.File]::ReadAllText($path))) {
+            $name = $m.Groups[1].Value
+            foreach ($d in @($dir) + $incDirs) {
+                $f = [IO.Path]::GetFullPath([IO.Path]::Combine($d, $name))
+                if ([IO.File]::Exists($f)) { $n = Newest $f; if ($n -gt $t) { $t = $n }; break }
+            }
+        }
+        $memo[$path] = $t
+        $t
+    }
+    # (the batches of generated code: each generated file starts with the same includes, one stands for all)
+    $genHeaders = [datetime]::MinValue
+    $genTime = @{}
+    if (Test-Path -LiteralPath $gen) {
+        $sample = [IO.Directory]::EnumerateFiles($gen, "*_0x*.cpp") | Select-Object -First 1
+        if ($sample) {
+            $head = ([IO.File]::ReadLines($sample) | Select-Object -First 40) -join "`n"
+            foreach ($m in $includeRe.Matches($head)) {
+                foreach ($d in $incDirs) {
+                    $f = [IO.Path]::Combine($d, $m.Groups[1].Value)
+                    if ([IO.File]::Exists($f)) { $n = Newest $f; if ($n -gt $genHeaders) { $genHeaders = $n }; break }
+                }
+            }
+        }
+        foreach ($fi in [IO.DirectoryInfo]::new($gen).EnumerateFiles("*.cpp")) { $genTime[$fi.Name] = $fi.LastWriteTimeUtc }
+    }
+    $own = [IO.Path]::GetFullPath($Root).TrimEnd('\') + '\'
+    $outDir = [IO.Path]::GetFullPath((Join-Path $Root "out")).TrimEnd('\') + '\'
+    $header = Join-Path $Build "transformers\tf_version\tf_version.h"
+    $commit = ""
+    try { $ErrorActionPreference = "Continue"; $commit = (& git -C $Root rev-parse HEAD 2>$null | Out-String).Trim() } finally { $ErrorActionPreference = "Stop" }
+    $versionStale = $commit -and (Test-Path -LiteralPath $header) -and -not (Select-String -LiteralPath $header -SimpleMatch $commit -Quiet)
+    $batches = 0; $other = 0; $all = 0
+    while ($queue.Count) {
+        $id = $queue.Dequeue()
+        if ($seen.ContainsKey($id) -or -not $byId.ContainsKey($id)) { continue }
+        $seen[$id] = $true
+        $tj = & $read $byId[$id].jsonFile
+        foreach ($d in @($tj.dependencies)) { if ($d -and $d.id) { $queue.Enqueue($d.id) } }
+        $groups = @($tj.compileGroups)
+        if (-not $groups.Count) { continue }
+        $objDir = [IO.Path]::GetFullPath([IO.Path]::Combine($Build, "$($tj.paths.build)", "$($tj.name).dir", $Config))
+        $objs = @{}
+        if ([IO.Directory]::Exists($objDir)) { foreach ($fi in [IO.DirectoryInfo]::new($objDir).EnumerateFiles("*.obj", [IO.SearchOption]::AllDirectories)) { $objs[$fi.Name] = $fi.LastWriteTimeUtc } }
+        foreach ($src in @($tj.sources)) {
+            if ($null -eq $src.compileGroupIndex) { continue }
+            if ($groups[$src.compileGroupIndex].language -notin "C", "CXX") { continue }
+            $path = $src.path
+            if (-not [IO.Path]::IsPathRooted($path)) { $path = [IO.Path]::Combine($srcRoot, $path) }
+            $path = [IO.Path]::GetFullPath($path)
+            $leaf = [IO.Path]::GetFileName($path)
+            $isBatch = $leaf -like "batch_*.cpp"
+            $all++
+            $o = $objs[[IO.Path]::GetFileNameWithoutExtension($path) + ".obj"]
+            $stale = $null -eq $o -or -not [IO.File]::Exists($path)
+            if (-not $stale -and $isBatch) {
+                $stale = $o -lt $genHeaders -or $o -lt [IO.File]::GetLastWriteTimeUtc($path)
+                if (-not $stale) {
+                    foreach ($line in [IO.File]::ReadLines($path)) {
+                        $i = $line.LastIndexOf('/')
+                        if ($i -lt 0) { continue }
+                        $t = $genTime[$line.Substring($i + 1).TrimEnd('"')]
+                        if ($null -eq $t -or $t -gt $o) { $stale = $true; break }
+                    }
+                }
+            } elseif (-not $stale) {
+                # (the project's own files followed through their includes; a fetched library's by its own time)
+                $mine = $path.StartsWith($own, [StringComparison]::OrdinalIgnoreCase) -and -not $path.StartsWith($outDir, [StringComparison]::OrdinalIgnoreCase)
+                $stale = $o -lt $(if ($mine) { Newest $path } else { [IO.File]::GetLastWriteTimeUtc($path) })
+                # (updates.cpp: the version header, written during the build, names the commit)
+                if (-not $stale -and $leaf -eq "updates.cpp" -and $versionStale) { $stale = $true }
+            }
+            if ($stale) { if ($isBatch) { $batches++ } else { $other++ } }
+        }
+    }
+    [pscustomobject]@{ Batches = $batches; Other = $other; Total = $batches + $other; All = $all }
+}
+
 Step "Configuring game build" "configure"
+# (the query for Get-CodemodelForecast: an empty file CMake answers at every configure)
+try {
+    $apiQuery = Join-Path $Build ".cmake\api\v1\query"
+    New-Item -ItemType Directory -Force -Path $apiQuery | Out-Null
+    $queryFile = Join-Path $apiQuery "codemodel-v2"
+    if (-not (Test-Path -LiteralPath $queryFile)) { Set-Content -LiteralPath $queryFile -Value "" -NoNewline }
+} catch {}
 Run cmake ($cmakeArgs + (Get-DepDefines $Root "game" $Build))
 Write-CompilerReport $Build "The game is"
 
 $forecast = $null
-try { $forecast = Get-CompileForecast } catch {}
+try { $forecast = Get-CodemodelForecast } catch { Write-Host "  (the build's file list could not be read: $($_.Exception.Message))" }
+if ($null -eq $forecast) { try { $forecast = Get-CompileForecast } catch {} }
 # Seconds per compiled file on this PC (the record of earlier builds; else a middling 8-core PC's):
 # a batch of generated code is the heavy kind, the game's and the runtime's own files the light.
 $perBatch = if ($History.ContainsKey("compile_batch")) { [double]$History["compile_batch"] } else { 3.0 }
 $perOther = if ($History.ContainsKey("compile_other")) { [double]$History["compile_other"] } else { 0.8 }
 $linkTime = if ($History.ContainsKey("link")) { [double]$History["link"] } else { 30.0 }
+# (after the last file of a build that compiled batches: the last batches still compiling, then the link - this PC's)
+$finishBatch = if ($History.ContainsKey("finish_batch")) { [double]$History["finish_batch"] } else { $null }
 function Expected([int]$b, [int]$o) { $b * $perBatch + $o * $perOther }
+# How many files compile at once: MSBuild's and the compiler's counts (both held to $GentleJobs with -Gentle)
+$Parallel = if ($Gentle) { $GentleJobs } else { [Math]::Max(1, [Environment]::ProcessorCount) }
+# The time after the last file has started: the files still compiling (the heaviest kind among the last ones started,
+# one file's own time = its share of the measured rate times the files compiling at once), then the link.
+function Get-FinishSeconds([double]$Scale) {
+    $heavy = if ($script:lastBatchAt -ne $null -and $script:compiled - $script:lastBatchIndex -lt $Parallel) { $perBatch } else { $perOther }
+    $drainAndLink = $heavy * $Scale * $Parallel + $linkTime
+    if ($heavy -eq $perBatch -and $null -ne $finishBatch) { $drainAndLink = $finishBatch }
+    $drainAndLink
+}
+# The measured rate: this build's time so far over the work its started files stand for (1.0 = as the record says);
+# from the start of the build only once enough files have started that the first burst (as many as compile at once,
+# all started together) no longer counts for much.
+function Get-RateScale([double]$Now) {
+    $done = Expected $script:compiledBatches ($script:compiled - $script:compiledBatches)
+    if ($script:compiled -lt 2 * $Parallel -or $done -le 0 -or $Now - $buildStart -lt 30) { return 1.0 }
+    [Math]::Min(8.0, [Math]::Max(0.1, ($Now - $buildStart) / $done))
+}
 $title = "Building TransformersRecomp ($Config)"
 if ($null -ne $forecast) {
-    $title += if ($forecast.Total -eq 0) { " - nothing to compile" } else { " - about $($forecast.Total) file(s) to compile, $(Format-Estimate ((Expected $forecast.Batches $forecast.Other) + $linkTime))" }
+    $title += if ($forecast.Total -eq 0) { " - nothing to compile" } else { " - $($forecast.Total) file(s) to compile, $(Format-Estimate ((Expected $forecast.Batches $forecast.Other) + (Get-FinishSeconds 1.0)))" }
 } else { $title += " - the first build takes a while" }
 Step $title "compile"
 # MSBuild names each source as it compiles it: those lines are counted (and kept out of the
-# output) and turned into a progress line every few seconds.
+# output) and turned into a progress line every few seconds; while it prints nothing (the last
+# files and the link) the line keeps coming with the time left counting down.
 $compiled = 0
 $compiledBatches = 0
 $lastCompileAt = $null
+$lastBatchAt = $null
+$lastBatchIndex = 0
 $lastShown = -100.0
+$finishAt = $null      # (when all files had started: the time the finish was expected to take, from then)
+$finishFrom = $null
 $buildStart = $Clock.Elapsed.TotalSeconds
+function Get-CompileProgressLine([double]$Now) {
+    if (-not $forecast) { return "    compiling the game: $script:compiled file(s) so far" }
+    $total = [Math]::Max($forecast.Total, $script:compiled)
+    $scale = Get-RateScale $Now
+    if ($script:compiled -lt $forecast.Total) {
+        $left = (Expected ([Math]::Max(0, $forecast.Batches - $script:compiledBatches)) ([Math]::Max(0, $forecast.Other - ($script:compiled - $script:compiledBatches)))) * $scale
+        return "    compiling the game: $script:compiled of about $total files, $(Format-Estimate ($left + (Get-FinishSeconds $scale))) left"
+    }
+    # (MSBuild names a file when it starts it: the last ones are still compiling, then the link)
+    if ($null -eq $script:finishFrom) { $script:finishFrom = $script:lastCompileAt; $script:finishAt = Get-FinishSeconds $scale }
+    $since = $Now - $script:finishFrom
+    $left = [Math]::Max($script:finishAt - $since, 0.25 * $since)   # (later than expected: it keeps an honest figure)
+    "    compiling the game: $script:compiled of about $total files, all started - finishing them and linking, $(Format-Estimate $left) left"
+}
+function Show-CompileProgress([double]$Now, [double]$Every) {
+    if ($script:compiled -eq 0 -or $Now - $script:lastShown -lt $Every) { return }
+    $script:lastShown = $Now
+    $progressLine = Get-CompileProgressLine $Now
+    Write-StepLog "build: $progressLine"
+    $progressLine
+}
 Remove-EmptyBuildFiles $Build    # (TODO 378)
 Invoke-HealingBuild (@("--build", $Build, "--config", $Config, "--target", "TransformersRecomp", "tfa_launcher", "--") + $BuildParallel + @("/v:m", "/p:UseMultiToolTask=true")) $Build {
     param($line)
     if ($line -match '^\s+([\w.+-]+)\.(c|cc|cpp|cxx)\s*$') {
         $script:compiled++
-        if ($Matches[1].StartsWith("batch_")) { $script:compiledBatches++ }
         $now = $Clock.Elapsed.TotalSeconds
+        if ($Matches[1].StartsWith("batch_")) { $script:compiledBatches++; $script:lastBatchAt = $now; $script:lastBatchIndex = $script:compiled }
         $script:lastCompileAt = $now
-        if ($now - $script:lastShown -ge 10 -or $script:compiled -eq 1) {
-            $script:lastShown = $now
-            $progressLine = if ($forecast -and $script:compiled -lt $forecast.Total) {
-                # what is left at the record's rates, corrected by how this build is going so far
-                $left = Expected ([Math]::Max(0, $forecast.Batches - $script:compiledBatches)) ([Math]::Max(0, $forecast.Other - ($script:compiled - $script:compiledBatches)))
-                $done = Expected $script:compiledBatches ($script:compiled - $script:compiledBatches)
-                if ($script:compiled -ge 8 -and $done -gt 0) { $left *= [Math]::Min(4.0, [Math]::Max(0.25, ($now - $buildStart) / $done)) }
-                "    compiling the game: $script:compiled of about $($forecast.Total) files, $(Format-Estimate ($left + $linkTime)) left"
-            } elseif ($forecast) {
-                # (MSBuild names a file when it starts it: the last ones are still compiling)
-                "    compiling the game: $script:compiled files started, finishing them and linking"
-            } else {
-                "    compiling the game: $script:compiled file(s) so far"
-            }
-            Write-StepLog "build: $progressLine"
-            $progressLine
-        }
-    } else { $line }
+        $script:finishFrom = $null
+        Show-CompileProgress $now $(if ($script:compiled -eq 1) { 0 } else { 10 })
+    } else {
+        $line
+        Show-CompileProgress $Clock.Elapsed.TotalSeconds 15
+    }
+} {
+    Show-CompileProgress $Clock.Elapsed.TotalSeconds 15
 }    # (a failed build: Invoke-HealingBuild throws)
 Close-Stage
 $end = $Clock.Elapsed.TotalSeconds
@@ -1109,6 +1326,8 @@ $History.Remove("compile_per_file")
 # (the time after the last file started: the link, when that file was a light one - after a batch
 # of generated code it is that batch's own compile too)
 if ($compiled -gt 0 -and $compiledBatches -eq 0) { $History["link"] = [Math]::Round($linkSeconds, 1) }
+# (and after a batch, from a build with enough of them: the last batches' compile and the link, for the next estimate)
+if ($compiledBatches -ge 20 -and $null -ne $lastBatchAt -and $compiled - $lastBatchIndex -lt $Parallel) { $History["finish_batch"] = [Math]::Round($linkSeconds, 1) }
 try {
     New-Item -ItemType Directory -Force (Split-Path $TimesFile) | Out-Null
     [pscustomobject]$History | ConvertTo-Json | Set-Content $TimesFile -Encoding ASCII

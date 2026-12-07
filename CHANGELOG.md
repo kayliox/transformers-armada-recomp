@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 1.0.6
+
+**Fixed**
+- Updating from the game works on PCs where Git isn't on the system PATH (it stopped with 'git is not recognized'). This happened right after a fresh install, when the game was started from the setup before Windows was restarted.
+- The setup's build progress and time left are now accurate: the file count comes from the build itself (a first build said "about 469" and compiled 739), and the time left keeps counting down while the last files finish and the game is linked.
+
 ## 1.0.5
 
 **Fixed**

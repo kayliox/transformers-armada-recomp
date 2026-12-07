@@ -274,6 +274,10 @@ trap {
 }
 # (the shared helpers: real-Python detection, probes, git long paths)
 . (Join-Path $Port "tools\setup_common.ps1")
+if (-not (Add-GitToPath)) {
+    Fail ("Git was not found on this PC, and the update needs it. Run the setup program (tfa-setup.exe in the game's folder) " +
+          "again: it installs Git and updates the game, and your settings and saves are kept.")
+}
 if ($Hooks) { . $Hooks }
 $pre = Get-PortPrefix $Repo $Port   # ("" in a clone of the game's repository; "port/" when one holds this folder)
 # (git never asks for anything in a window without anyone to answer: the game's update is unattended)

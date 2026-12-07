@@ -28,6 +28,24 @@ function Update-PathFromRegistry {
     $env:PATH = "$env:PATH;$machine;$user"
 }
 
+# Git on PATH for this script and what it starts, also when the PATH it was given has no Git: a program started
+# before Git was installed (Explorer, or the setup's own window, which then started the game) keeps the PATH it had,
+# and the game's update stopped at "The term 'git' is not recognized" on a fresh Windows 11 (1.0.5). PATH is read
+# again from the registry (Machine + User), then Git's usual install folders are tried (as tfa-setup.exe does).
+# $true when git is found.
+function Add-GitToPath {
+    if (Get-Command git -CommandType Application -ErrorAction SilentlyContinue) { return $true }
+    Update-PathFromRegistry
+    if (Get-Command git -CommandType Application -ErrorAction SilentlyContinue) { return $true }
+    $bases = @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}) + @($(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Programs" }))
+    foreach ($base in $bases) {
+        if (-not $base) { continue }
+        $dir = Join-Path $base "Git\cmd"
+        if (Test-Path -LiteralPath (Join-Path $dir "git.exe")) { $env:PATH = "$dir;$env:PATH"; return $true }
+    }
+    $false
+}
+
 # A real Python 3.11 or newer - never Windows' "python" shortcut (WindowsApps\python.exe, an App
 # execution alias that only opens the Microsoft Store: found on a PC without Python, 2026-10-30).
 # Returns its python.exe, or $null. Use-Python puts its folders first on PATH, so build.ps1 and the
