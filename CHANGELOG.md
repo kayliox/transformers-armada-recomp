@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 1.0.5
+
+**Fixed**
+- The setup now starts on a fresh Windows install (it no longer needs the Microsoft Visual C++ runtime).
+
 ## 1.0.4
 
 **Fixed**

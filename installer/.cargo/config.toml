@@ -1,0 +1,5 @@
+# Plain cargo builds (cargo build / cargo test) on Windows: link the C runtime into the exe, so it starts on a
+# fresh Windows without the Visual C++ runtime (VCRUNTIME140.dll). The release build (build.ps1) sets
+# CARGO_ENCODED_RUSTFLAGS, which replaces these rustflags, so it passes the same flag itself.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
