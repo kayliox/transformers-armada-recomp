@@ -210,7 +210,7 @@ instructions = [
   # (TODO 468) Starscream's shoulder cannons (0x488B60, taNALCannonFireCommand::Update) lift him a fixed height per call:
   # the words at 0x6CE444 / 0x6CE448 hold the heights x 30/R (setFrameWords). The wind-up's 0.5 is built inline
   # (lui $v0, 0x3F00 at 0x488D6C, then mtc1): only the mtc1 is replaced, $v0 is dead after it (next written at 0x488DA8).
-  { address = "0x488d84", value = "0xc783b354" }, # 0x488B60 state 2 (wind-up) z += 0.5 a call: increment 0.5 (was mtc1 $v0, $f3)
+  { address = "0x488d84", value = "0xc783b354", replaces = "0x44821800" }, # 0x488B60 state 2 (wind-up) z += 0.5 a call: increment 0.5 (was mtc1 $v0, $f3)
   { address = "0x488f94", value = "0xc783b358" }, # 0x488B60 state 4 (cannons firing) z += 0.1 a call: increment 0.1 (was lwc1 $f3, -0x62F8($gp))
   { address = "0x52a5ec", value = "0xc780a1b0" }, # 0x52A440 gp-0x34C4 (vertical accel) toward state+0x10: share 0.2 (was lwc1 $f0, -0x7388($gp))
   { address = "0x52a51c", value = "0xc782a1e4" }, # 0x52A440 v.xy += 0.1*dir (both components), then speed cap: increment 0.1 (was lwc1 $f2, -0x748C($gp))

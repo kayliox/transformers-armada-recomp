@@ -1,5 +1,12 @@
 # What's new
 
+## Unreleased
+
+## 1.0.4
+
+**Fixed**
+- The setup works with the European disc again (it stopped with a Python error).
+
 ## 1.0.3
 
 **Fixed**
