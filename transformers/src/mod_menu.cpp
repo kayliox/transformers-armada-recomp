@@ -29,6 +29,7 @@
 #include "save_io.h"
 #include "state_manager.h"
 #include "updates.h"
+#include "renderer_choice.h"
 #include "nr_install.h" // (nr_core S12: the menu shot's twin of the core's window)
 
 #include "ps2_runtime.h"
@@ -1727,6 +1728,67 @@ namespace mod_menu
         // last tab (down).
         int g_page = 0;
 
+        // (TODO 475, the user) After "Restart to apply" the menu opens again where the player was: the tab and how far its
+        // page was scrolled are written just before the restart (f1_reopen.txt beside settings.ini, not the memory card),
+        // read and deleted on the first picture after the start. A note older than two minutes (a restart that did not
+        // happen) is deleted unread, so an ordinary start never opens the menu.
+        float g_pageScroll = 0.0f;   // (the page's scroll now, kept each picture)
+        float g_restoreScroll = -1.0f; // (the scroll to put back once the page has its height; -1 none)
+        int g_restoreTries = 0;
+
+        fs::path reopenFile()
+        {
+            const fs::path settings = install_layout::settingsFile();
+            return (settings.empty() ? fs::current_path() : settings.parent_path()) / "f1_reopen.txt";
+        }
+
+        void saveReopen()
+        {
+            std::ofstream f(reopenFile(), std::ios::trunc);
+            if (!f)
+                return;
+            f << "page=" << kPages[g_page].name << "\nscroll=" << g_pageScroll << "\ntime=" << static_cast<long long>(std::time(nullptr)) << "\n";
+            std::fprintf(stderr, "[mod menu] the menu reopens after the restart: %s, scrolled %.0f\n", kPages[g_page].name, g_pageScroll);
+        }
+
+        void takeReopen()
+        {
+            std::error_code ec;
+            const fs::path p = reopenFile();
+            if (!fs::exists(p, ec))
+                return;
+            std::string page;
+            float scroll = 0.0f;
+            long long when = 0;
+            {
+                std::ifstream f(p);
+                std::string line;
+                while (std::getline(f, line))
+                {
+                    if (line.rfind("page=", 0) == 0)
+                        page = line.substr(5);
+                    else if (line.rfind("scroll=", 0) == 0)
+                        scroll = static_cast<float>(std::atof(line.c_str() + 7));
+                    else if (line.rfind("time=", 0) == 0)
+                        when = std::atoll(line.c_str() + 5);
+                }
+            }
+            fs::remove(p, ec);
+            const long long age = static_cast<long long>(std::time(nullptr)) - when;
+            if (when <= 0 || age < 0 || age > 120)
+                return;
+            for (int i = 0; i < static_cast<int>(std::size(kPages)); ++i)
+                if (page == kPages[i].name)
+                {
+                    g_page = i;
+                    g_open = true;
+                    g_restoreScroll = std::max(0.0f, scroll);
+                    g_restoreTries = 0;
+                    std::fprintf(stderr, "[mod menu] opened again after the restart: %s, scrolled %.0f\n", kPages[i].name, scroll);
+                    break;
+                }
+        }
+
         using SettingRow = ps2_settings::detail::Row;
 
         // The display page's settings, in this order, whatever their section.
@@ -1965,7 +2027,14 @@ namespace mod_menu
             return c.label;
         }
 
-        bool rowShown(const SettingRow &r) { return !r.choices.empty() && !otherRenderersRow(r); }
+        // (TODO 474) The software renderer's rows: the Renderer row with Native alone (nothing to choose) and the Debug
+        // page's Software switch are not shown (TF_ALLOW_EMULATED=1, developer tests: shown).
+        bool softwareRendererRow(const SettingRow &r)
+        {
+            static const bool developer = [] { const char *e = std::getenv("TF_ALLOW_EMULATED"); return e && *e == '1'; }();
+            return !developer && ((r.key == "TF_RENDERER" && r.choices.size() < 2u) || r.key == "PS2X_GPU");
+        }
+        bool rowShown(const SettingRow &r) { return !r.choices.empty() && !otherRenderersRow(r) && !softwareRendererRow(r); }
 
         void pageHeading(const char *text)
         {
@@ -2166,6 +2235,16 @@ namespace mod_menu
                                      preset("Medium", "2", "4", "1", "4", "0", "medium", {"auto"}), // (today's defaults)
                                      preset("High", "3", "4", "2", "4", "0", "high", {}),
                                      preset("Ultra", "4", "4", "2", "8", "1", "ultra", {})};
+            // (TODO 476, the user 2026-12-08) Low takes the Trees row's cheapest step, Console (the PS2's own distance, flat far
+            // trees), set as the Trees row sets it at Draw distance 1x: Forest distance 1x, Far trees flat - not left on Auto,
+            // so the row reads Console whatever Auto would make of it.
+            for (Pair &p : list.front().pairs)
+            {
+                if (std::strcmp(p.key, "TF_FOREST_DISTANCE") == 0)
+                    p.value = "1";
+                else if (std::strcmp(p.key, "TF_FOREST_SPRITES") == 0)
+                    p.value = "0";
+            }
             Option &ultra = list.back();
             for (Pair &p : ultra.pairs)
             {
@@ -3554,6 +3633,14 @@ namespace mod_menu
             ImGui::PushTextWrapPos(pageWidth - size);
             drawPage(kPages[g_page].page, runtime);
             ImGui::Dummy(ImVec2(0.0f, size));
+            // (TODO 475) The scroll put back after a restart once the page has its height (a few pictures at most), then kept.
+            if (g_restoreScroll >= 0.0f && (ImGui::GetScrollMaxY() >= g_restoreScroll || ++g_restoreTries > 10))
+            {
+                ImGui::SetScrollY(std::min(g_restoreScroll, ImGui::GetScrollMaxY()));
+                g_restoreScroll = -1.0f;
+            }
+            else if (g_restoreScroll < 0.0f)
+                g_pageScroll = ImGui::GetScrollY();
             ImGui::PopTextWrapPos();
             ImGui::PopFont();
             ImGui::EndChild();
@@ -3642,7 +3729,10 @@ namespace mod_menu
                         }
                     }
                     else
+                    {
+                        saveReopen(); // (TODO 475: the menu back on this tab after the restart)
                         ps2_settings::restartNow(runtime);
+                    }
                 }
                 ImGui::PopFont();
             }
@@ -3914,6 +4004,14 @@ namespace mod_menu
         // before this frame, and misses a quick tap); Ctrl+F1 is the runtime's debugger.
         static const bool watching = (ps2_host_input::watchKey(KEY_F1), true);
         (void)watching;
+        // (TODO 475 / 474, the first picture) The menu opened again where a "Restart to apply" left it; a settings.ini line
+        // for the retired software renderer written back as the native one.
+        if (static bool first = true; first)
+        {
+            first = false;
+            takeReopen();
+            renderer_choice::persist();
+        }
         // (closed since the last frame: counted for the Options pages, which read their values again, closeCount)
         static bool closeWatch = false;
         static uint64_t openPictures = 0u;

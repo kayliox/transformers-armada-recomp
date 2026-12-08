@@ -42,6 +42,13 @@
 // (Not <windows.h>: its names clash with raylib's.)
 extern "C" __declspec(dllimport) void *__stdcall GetCurrentThread(void);
 extern "C" __declspec(dllimport) int __stdcall SetThreadPriority(void *thread, int priority);
+// (perf/core-igpu: the free physical memory, MEMORYSTATUSEX's layout, for how many images are decoded at once)
+struct NrMemoryStatus
+{
+    unsigned long length, load;
+    unsigned long long totalPhys, availPhys, totalPage, availPage, totalVirtual, availVirtual, availExtended;
+};
+extern "C" __declspec(dllimport) int __stdcall GlobalMemoryStatusEx(NrMemoryStatus *status);
 #endif
 
 // (nr_core S1c) The developer's own asset tree (dev_tree.h): the host's, through nr_core::HiresHost.
@@ -663,6 +670,15 @@ namespace nr
         std::mutex g_queueMutex;
         std::condition_variable g_queueCv;
         std::deque<Request> g_requests;
+        // (perf/core-igpu) Which request a free loader takes: the font atlases first (TODO 186, pushed to the front), then the
+        // NEWEST - the images just come into view - rather than the oldest, which may have left the view while they waited
+        // behind a place's first burst. TF_HIRES_ORDER=fifo: the oldest first, as before.
+        bool newestFirst()
+        {
+            static const bool on = !(std::getenv("TF_HIRES_ORDER") && std::strcmp(std::getenv("TF_HIRES_ORDER"), "fifo") == 0);
+            return on;
+        }
+        size_t g_priorityQueued = 0; // (how many at the front of g_requests are font atlases: taken first in either order)
         std::vector<UpscaledResult> g_finished;
         bool g_workerStarted = false;
         std::atomic<uint64_t> g_dropped{0};
@@ -1137,8 +1153,18 @@ namespace nr
                 {
                     std::unique_lock<std::mutex> lock(g_queueMutex);
                     g_queueCv.wait(lock, [] { return !g_requests.empty(); });
-                    r = std::move(g_requests.front());
-                    g_requests.pop_front();
+                    if (g_priorityQueued > 0u || !newestFirst())
+                    {
+                        r = std::move(g_requests.front());
+                        g_requests.pop_front();
+                        if (g_priorityQueued > 0u)
+                            --g_priorityQueued;
+                    }
+                    else
+                    {
+                        r = std::move(g_requests.back());
+                        g_requests.pop_back();
+                    }
                 }
                 const auto taken = std::chrono::steady_clock::now();
                 const uint64_t pngsBefore = g_pngLoads.load(std::memory_order_relaxed);
@@ -1213,10 +1239,26 @@ namespace nr
             // Windows' BACKGROUND mode - lowest CPU, I/O and memory priority, so any other program, the
             // desktop and the game's own threads always go first; and the PNG decode + compression on at
             // most half of them at once (TF_HIRES_HEAVY=<n>). TF_HIRES_BACKGROUND=0: below normal, as before.)
-            const unsigned byMachine = std::max(1u, std::min(hw / 2u, hw > 4u ? hw - 4u : 1u));
+            // (perf/core-igpu, the ThinkCentre's i5-8400T: 6 threads gave 2 loaders and 1 decode at once - a place's first large
+            // images waited 1.6-3.4 s in the queue (the median in view) while 5 cores sat idle behind a GPU-bound game. Now: the
+            // hardware threads less 2 (the game's own and the desktop's), at most 6; PNG decodes on at most half the threads, one
+            // loader always left for the cache's quick reads - and never more at once than the free memory takes (a 4096 image
+            // decoded and compressed: up to ~150 MB, 384 MB counted each). A PC of 12 threads or more keeps its half of the loaders
+            // (3 of 6), as before. TF_HIRES_LOADERS=old: the old counts (2 and 1 on six threads).)
+            const bool oldCounts = std::getenv("TF_HIRES_LOADERS") && std::strcmp(std::getenv("TF_HIRES_LOADERS"), "old") == 0;
+            const unsigned byMachine = oldCounts ? std::max(1u, std::min(hw / 2u, hw > 4u ? hw - 4u : 1u)) : std::clamp(hw > 2u ? hw - 2u : 1u, 1u, 6u);
             const unsigned n = std::clamp(e && *e ? static_cast<unsigned>(std::atoi(e)) : byMachine, 1u, e && *e ? 16u : 6u);
             const char *h = std::getenv("TF_HIRES_HEAVY");
-            g_heavyMax = std::clamp(h && *h ? static_cast<unsigned>(std::atoi(h)) : (n + 1u) / 2u, 1u, n);
+            unsigned heavyByMachine = (n + 1u) / 2u;
+            if (!oldCounts && hw < 12u)
+                heavyByMachine = std::max(1u, std::min(hw / 2u, n > 1u ? n - 1u : 1u));
+#if defined(_WIN32)
+            NrMemoryStatus ms{};
+            ms.length = sizeof ms;
+            if (!oldCounts && GlobalMemoryStatusEx(&ms) && ms.availPhys)
+                heavyByMachine = std::min(heavyByMachine, std::max(1u, static_cast<unsigned>(ms.availPhys / (384ull << 20))));
+#endif
+            g_heavyMax = std::clamp(h && *h ? static_cast<unsigned>(std::atoi(h)) : heavyByMachine, 1u, n);
             // (TODO 121: BACKGROUND mode only while decoding and compressing a PNG - HeavySlot; the whole time
             // starved the cache's reads behind any busy program. TF_HIRES_BACKGROUND=0: never, =all: always.)
             const char *bg = std::getenv("TF_HIRES_BACKGROUND");
@@ -1248,7 +1290,10 @@ namespace nr
                         break;
                     }
         if (font)
+        {
             g_requests.push_front(Request{ticket, name, std::move(game)});
+            ++g_priorityQueued;
+        }
         else
             g_requests.push_back(Request{ticket, name, std::move(game)});
         g_queueCv.notify_one();

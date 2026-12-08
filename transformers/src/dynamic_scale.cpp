@@ -9,6 +9,7 @@
 
 #include "dynamic_scale.h"
 
+#include "mod_menu.h"
 #include "nr_frame.h"
 #include "nr_install.h"
 
@@ -67,6 +68,18 @@ namespace dynamic_scale
                     g_level = i;
             g_lastJudge = now;
             g_frames = 0;
+            return;
+        }
+        // (TODO 470) Not judged while the F1 menu is open: behind the menu the GPU's frame time says nothing of the game (on
+        // the ThinkCentre's UHD 630 it read 3-4 ms, and the scale climbed 50 -> 67% in four steps), and each step re-made the
+        // live picture at a new size while the menu was drawn over it - the green flashes the player saw only with F1 open.
+        // The scale stays as it is until the menu closes; that second's frames are not counted. TF_DYNSCALE_IN_MENU=1: as before.
+        static const bool inMenuToo = std::getenv("TF_DYNSCALE_IN_MENU") && *std::getenv("TF_DYNSCALE_IN_MENU") == '1';
+        if (!inMenuToo && mod_menu::isOpen())
+        {
+            g_upSeconds = g_overSeconds = 0;
+            g_frames = 0;
+            g_lastJudge = now;
             return;
         }
         if (now - g_lastJudge < std::chrono::seconds(1))

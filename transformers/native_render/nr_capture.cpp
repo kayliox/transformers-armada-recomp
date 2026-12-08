@@ -6974,11 +6974,16 @@ namespace nr
             s.label = "Renderer";
             s.order = 1;
             s.help = "Native (DX12, preview): the game drawn by the PC renderer (Direct3D 12) - more frames, sharper "
-                     "pictures; menus and movies too, the PS2 graphics chip left with nothing to draw. Emulated: the PS2's "
-                     "graphics chip emulated, as before. Takes a restart.";
+                     "pictures; menus and movies too, the PS2 graphics chip left with nothing to draw. Takes a restart.";
             if (nr::nativeBackendChosen())
             {
-                s.choices = {{"emulated", "Emulated (PS2)"}, {"native", "Native (DX12, preview)"}};
+                // (TODO 474) Native only: the emulated (software) renderer is no longer offered, and a settings.ini still
+                // set to it falls back at the start (renderer_choice.h). TF_ALLOW_EMULATED=1 (developer tests): both.
+                const char *dev = std::getenv("TF_ALLOW_EMULATED");
+                if (dev && *dev == '1')
+                    s.choices = {{"emulated", "Emulated (PS2)"}, {"native", "Native (DX12, preview)"}};
+                else
+                    s.choices = {{"native", "Native (DX12, preview)"}};
                 s.defaultValue = "native"; // (TODO 163: the port's renderer; main.cpp sets TF_RENDERER=native when nothing chose)
             }
             else
@@ -7395,6 +7400,32 @@ namespace nr
             s.unavailableHelp = "Only for the native renderer (Display: Renderer).";
             ps2_settings::add(s);
         }
+        // (perf/core-igpu) FSR 1's output held to a number of lines (TF_NATIVE_UPSCALE_LINES, live; frame::upscaleLines): above
+        // it the screen's plain stretch takes the picture the rest of the way. On built-in graphics (graphics_driver's Low preset)
+        // 1080 by default: FSR's two passes at a 1440p window's full size cost the UHD 630 several ms a frame that the render scale
+        // could not lower. Full: the window's size, as before (the default on graphics cards).
+        {
+            ps2_settings::Setting s;
+            s.key = "TF_NATIVE_UPSCALE_LINES";
+            s.section = "Graphics";
+            s.label = "Upscaler output (native renderer)";
+            s.order = 56;
+            s.help = "Native renderer, FSR 1: the size it enlarges the picture to before the screen stretches it the rest of the "
+                     "way. Full: the window's size (the sharpest). 1080p or lower: faster on built-in graphics, where FSR at the "
+                     "window's full size costs several milliseconds a frame (the default there is 1080p).";
+            s.choices = {{"0", "Full"}, {"1440", "1440p"}, {"1080", "1080p"}, {"900", "900p"}, {"720", "720p"}};
+            s.defaultValue = graphics_driver::defaultFor("TF_NATIVE_UPSCALE_LINES", "0");
+            s.apply = [](const std::string &value) {
+                frame::setUpscaleLines(std::atoi(value.c_str()));
+                return true;
+            };
+            s.available = []() {
+                const char *on = std::getenv("TF_NATIVE_RENDER");
+                return ps2_settings::choice("TF_RENDERER") == "native" || (on && *on && *on != '0');
+            };
+            s.unavailableHelp = "Only for the native renderer (Display: Renderer).";
+            ps2_settings::add(s);
+        }
         // Its sharpening (TF_NATIVE_SHARPEN, live): Auto sharpens only below render scale 100%, where the enlarged picture
         // comes out soft - nothing changes at 100%. Drawn in the FXAA pass (the edge filter's default).
         {
@@ -7432,7 +7463,7 @@ namespace nr
                      "slightly differently). "
                      "Automatic: from your graphics card's memory. Takes effect after a restart.";
             s.choices = {{"auto", "Automatic"}, {"low", "Low"}, {"medium", "Medium"}, {"high", "High"}, {"ultra", "Ultra"}};
-            s.defaultValue = "auto";
+            s.defaultValue = graphics_driver::defaultFor("TF_NATIVE_QUALITY", "auto"); // (TODO 476: "low" on built-in graphics, the Low preset's)
             s.apply = [](const std::string &) { return false; };
             s.available = []() {
                 const char *on = std::getenv("TF_NATIVE_RENDER");

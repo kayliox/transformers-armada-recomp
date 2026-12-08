@@ -35,6 +35,7 @@
 #include "iop_tripwire.h"
 #include "restart_wait.h"
 #include "ultra_migrate.h"
+#include "renderer_choice.h"
 #if defined(PS2X_ENABLE_DEBUG_UI)
 #include "ps2_debug_panel.h"
 #endif
@@ -422,6 +423,8 @@ int main(int argc, char *argv[])
     // (TODO 295) Built-in or low-end graphics: the Low preset's values for the graphics settings settings.ini does not
     // set (after the file is read, before anything reads them).
     graphics_driver::applyLowEndDefaults();
+    // (TODO 474) The software renderer is no longer a choice: a settings.ini still set to it falls back here.
+    renderer_choice::applyFallback();
     // (TODO 163) The renderer the settings choose by default: the native one (N1, the port's own - Emulated stays a
     // choice). Set before anything reads TF_RENDERER (the scale below, the native renderer's install, VU1's); a
     // settings.ini line or a variable already set wins.

@@ -35,6 +35,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace tf::port
@@ -46,10 +47,138 @@ namespace tf::port
 #if defined(_WIN32)
 extern "C" __declspec(dllimport) void *__stdcall GetCurrentThread(void);
 extern "C" __declspec(dllimport) int __stdcall SetThreadPriority(void *thread, int priority);
+extern "C" __declspec(dllimport) void *__stdcall LoadLibraryA(const char *name);
+extern "C" __declspec(dllimport) void *__stdcall GetProcAddress(void *module, const char *name);
 #endif
 
 namespace nr
 {
+    // ---- (perf/core-igpu) The window's own GPU time, with TF_NATIVE_PROFILE: GL timer queries around the CPU hand-over's upload
+    // and FSR 1's passes (EASU, RCAS, the stretch of a held output), every 300 presents: the GPU time the window adds to the
+    // renderer's own (the profile's "whole frame on the GPU" is Direct3D's alone). Windows only (wglGetProcAddress); a ring of
+    // query sets, each read three presents later when its result is in (no stall). The upload's CPU time is timed too.
+    namespace gltime
+    {
+        enum Stage
+        {
+            Upload,
+            Easu,
+            Rcas,
+            Stretch,
+            kStages
+        };
+        const char *const kNames[kStages] = {"hand-over upload", "FSR EASU", "FSR RCAS", "stretch of the held output"};
+#if defined(_WIN32)
+        constexpr int kRing = 4;
+        constexpr unsigned kTimeElapsed = 0x88BFu, kResult = 0x8866u, kResultAvailable = 0x8867u;
+        struct Gl
+        {
+            void(__stdcall *genQueries)(int, unsigned *) = nullptr;
+            void(__stdcall *beginQuery)(unsigned, unsigned) = nullptr;
+            void(__stdcall *endQuery)(unsigned) = nullptr;
+            void(__stdcall *getQueryObjectuiv)(unsigned, unsigned, unsigned *) = nullptr;
+            void(__stdcall *getQueryObjectui64v)(unsigned, unsigned, unsigned long long *) = nullptr;
+        } gl;
+        int g_state = 0; // 0 not tried, 1 on, -1 off
+        unsigned g_queries[kRing][kStages] = {};
+        bool g_used[kRing][kStages] = {};
+        int g_ring = 0;
+        int g_open = -1;
+        double g_sumMs[kStages] = {}, g_uploadCpuMs = 0.0;
+        unsigned g_count[kStages] = {}, g_uploads = 0, g_presents = 0;
+
+        bool on()
+        {
+            if (g_state != 0)
+                return g_state > 0;
+            g_state = -1;
+            if (!std::getenv("TF_NATIVE_PROFILE"))
+                return false;
+            void *module = LoadLibraryA("opengl32.dll");
+            auto wglGet = module ? reinterpret_cast<void *(__stdcall *)(const char *)>(GetProcAddress(module, "wglGetProcAddress")) : nullptr;
+            auto load = [&](auto &fn, const char *name) {
+                void *p = wglGet ? wglGet(name) : nullptr;
+                fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(p);
+                return p != nullptr;
+            };
+            if (!(load(gl.genQueries, "glGenQueries") && load(gl.beginQuery, "glBeginQuery") && load(gl.endQuery, "glEndQuery") &&
+                  load(gl.getQueryObjectuiv, "glGetQueryObjectuiv") && load(gl.getQueryObjectui64v, "glGetQueryObjectui64v")))
+            {
+                std::fprintf(stderr, "[native render] profile: the window's GL timer queries not available\n");
+                return false;
+            }
+            gl.genQueries(kRing * kStages, &g_queries[0][0]);
+            g_state = 1;
+            return true;
+        }
+
+        // (once a present, before its GL work: the set from kRing - 1 presents ago read, the ring moved on)
+        void frame()
+        {
+            if (!on())
+                return;
+            g_ring = (g_ring + 1) % kRing;
+            for (int s = 0; s < kStages; ++s)
+                if (g_used[g_ring][s])
+                {
+                    g_used[g_ring][s] = false;
+                    unsigned ready = 0;
+                    gl.getQueryObjectuiv(g_queries[g_ring][s], kResultAvailable, &ready);
+                    if (!ready)
+                        continue; // (not in yet after kRing presents: left out, not waited for)
+                    unsigned long long ns = 0;
+                    gl.getQueryObjectui64v(g_queries[g_ring][s], kResult, &ns);
+                    g_sumMs[s] += static_cast<double>(ns) / 1e6;
+                    ++g_count[s];
+                }
+            if (++g_presents == 300u)
+            {
+                std::fprintf(stderr, "[native render] profile: the window's GPU time a present (300 presents):");
+                for (int s = 0; s < kStages; ++s)
+                    std::fprintf(stderr, " %s %.3f ms (%u)%s", kNames[s], g_count[s] ? g_sumMs[s] / g_count[s] : 0.0, g_count[s], s + 1 < kStages ? "," : "");
+                std::fprintf(stderr, "; the upload's CPU time %.3f ms (%u)\n", g_uploads ? g_uploadCpuMs / g_uploads : 0.0, g_uploads);
+                for (int s = 0; s < kStages; ++s)
+                {
+                    g_sumMs[s] = 0.0;
+                    g_count[s] = 0;
+                }
+                g_uploadCpuMs = 0.0;
+                g_uploads = 0;
+                g_presents = 0;
+            }
+        }
+        void begin(Stage s)
+        {
+            if (g_state <= 0 || g_open >= 0)
+                return;
+            rlDrawRenderBatchActive(); // (what raylib batched before belongs to the stage before)
+            gl.beginQuery(kTimeElapsed, g_queries[g_ring][s]);
+            g_open = s;
+        }
+        void end()
+        {
+            if (g_state <= 0 || g_open < 0)
+                return;
+            rlDrawRenderBatchActive();
+            gl.endQuery(kTimeElapsed);
+            g_used[g_ring][g_open] = true;
+            g_open = -1;
+        }
+        void uploadCpu(double ms)
+        {
+            if (g_state <= 0)
+                return;
+            g_uploadCpuMs += ms;
+            ++g_uploads;
+        }
+#else
+        void frame() {}
+        void begin(Stage) {}
+        void end() {}
+        void uploadCpu(double) {}
+#endif
+    }
+
     namespace
     {
         // (S2b) A shared picture as the pacing log (nr_pacelog.cpp) takes it.
@@ -142,6 +271,7 @@ namespace nr
         bool provide(unsigned int &texture, int &width, int &height)
         {
             g_swapPicture = -1;
+            gltime::frame(); // (perf/core-igpu, TF_NATIVE_PROFILE: the window's GPU time)
             static Texture2D shown{};
             static uint64_t serial = 0;
             static bool asked = false;
@@ -343,6 +473,8 @@ namespace nr
             {
                 fresh = true;
                 g_takenSerial.store(serial, std::memory_order_relaxed);
+                const auto uploadStart = std::chrono::steady_clock::now();
+                gltime::begin(gltime::Upload);
                 if (shown.id == 0u || shown.width != static_cast<int>(w) || shown.height != static_cast<int>(h))
                 {
                     if (shown.id != 0u)
@@ -354,6 +486,8 @@ namespace nr
                 }
                 else
                     UpdateTexture(shown, pixels.data());
+                gltime::end();
+                gltime::uploadCpu(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uploadStart).count());
             }
 #endif
             // (No new native picture for a while - a movie, a screen the native renderer does not draw
@@ -743,37 +877,68 @@ void main()
         }
 
         // ps2_host_display::setPictureDrawer: true when drawn.
+        // (perf/core-igpu) The output held to frame::upscaleLines() (the F1 "Upscaler output"; 1080 by default on built-in
+        // graphics): EASU into a texture of the held size, RCAS into a second one, and that stretched (bilinear) to the window -
+        // a third of the pixels FSR's passes cost at 1440p, a quarter at 4K. Unheld: EASU at the window's size and RCAS onto
+        // the window, as before.
+        RenderTexture2D g_out{};
         bool draw(unsigned int texture, int width, int height, float srcX, float srcY, float srcW, float srcH, float dstX, float dstY,
                   float dstW, float dstH)
         {
             if (!frame::fsrOn() || dstW <= srcW * 1.01f || dstH <= srcH * 1.01f || !ready())
                 return false;
-            const int ow = static_cast<int>(std::lround(dstW)), oh = static_cast<int>(std::lround(dstH));
-            if (ow <= 0 || oh <= 0)
+            int ow = 0, oh = 0;
+            if (!frame::upscaleOutput(srcW, srcH, dstW, dstH, ow, oh))
                 return false;
-            if (g_mid.id == 0u || g_mid.texture.width != ow || g_mid.texture.height != oh)
+            const bool held = ow != static_cast<int>(std::lround(dstW)) || oh != static_cast<int>(std::lround(dstH));
+            auto sized = [](RenderTexture2D &rt, int w, int h, bool bilinear) {
+                if (rt.id != 0u && rt.texture.width == w && rt.texture.height == h)
+                    return true;
+                if (rt.id != 0u)
+                    UnloadRenderTexture(rt);
+                rt = LoadRenderTexture(w, h);
+                if (rt.id != 0u && bilinear)
+                    SetTextureFilter(rt.texture, TEXTURE_FILTER_BILINEAR);
+                return rt.id != 0u;
+            };
+            if (!sized(g_mid, ow, oh, false) || (held && !sized(g_out, ow, oh, true)))
+                return false;
+            if (!held && g_out.id != 0u)
             {
-                if (g_mid.id != 0u)
-                    UnloadRenderTexture(g_mid);
-                g_mid = LoadRenderTexture(ow, oh);
-                if (g_mid.id == 0u)
-                    return false;
+                UnloadRenderTexture(g_out); // (the held size no longer used: its memory back)
+                g_out = RenderTexture2D{};
             }
             const Texture2D picture{texture, width, height, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+            gltime::begin(gltime::Easu);
             BeginTextureMode(g_mid);
             BeginShaderMode(g_easu);
             DrawTexturePro(picture, Rectangle{srcX, srcY, srcW, srcH}, Rectangle{0.0f, 0.0f, static_cast<float>(ow), static_cast<float>(oh)},
                            Vector2{0.0f, 0.0f}, 0.0f, WHITE);
             EndShaderMode();
             EndTextureMode();
+            gltime::end();
             // (RCAS's sharpness in stops, 0 = the most: AMD's default 0.2; TF_NATIVE_FSR_SHARPNESS=<stops>)
             static const float sharp = std::exp2(-(std::getenv("TF_NATIVE_FSR_SHARPNESS") ? static_cast<float>(std::atof(std::getenv("TF_NATIVE_FSR_SHARPNESS"))) : 0.2f));
+            gltime::begin(gltime::Rcas);
+            if (held)
+                BeginTextureMode(g_out);
             BeginShaderMode(g_rcas);
             SetShaderValue(g_rcas, g_sharpLoc, &sharp, SHADER_UNIFORM_FLOAT);
             // (a render texture's rows are upside down: read it flipped)
-            DrawTexturePro(g_mid.texture, Rectangle{0.0f, 0.0f, static_cast<float>(ow), -static_cast<float>(oh)}, Rectangle{dstX, dstY, dstW, dstH},
-                           Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+            const Rectangle rcasDst = held ? Rectangle{0.0f, 0.0f, static_cast<float>(ow), static_cast<float>(oh)} : Rectangle{dstX, dstY, dstW, dstH};
+            DrawTexturePro(g_mid.texture, Rectangle{0.0f, 0.0f, static_cast<float>(ow), -static_cast<float>(oh)}, rcasDst, Vector2{0.0f, 0.0f}, 0.0f,
+                           WHITE);
             EndShaderMode();
+            if (held)
+                EndTextureMode();
+            gltime::end();
+            if (held)
+            {
+                gltime::begin(gltime::Stretch);
+                DrawTexturePro(g_out.texture, Rectangle{0.0f, 0.0f, static_cast<float>(ow), -static_cast<float>(oh)}, Rectangle{dstX, dstY, dstW, dstH},
+                               Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+                gltime::end();
+            }
             // (told for each new size, the first few)
             static int lastW = 0, lastH = 0;
             if ((width != lastW || height != lastH) && g_drawn < 8u)

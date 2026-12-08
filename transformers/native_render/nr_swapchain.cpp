@@ -14,6 +14,7 @@
 // Not used by the recomp's player build: nothing calls present().
 #include "nr_core.h"
 #include "nr_window.h"
+#include "nr_frame.h" // (perf/core-igpu: frame::upscaleOutput, the held FSR output)
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -202,9 +203,11 @@ float4 psRcas(V v) : SV_Target
 
         constexpr UINT kBuffers = 3;
         constexpr DXGI_FORMAT kFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-        // The shader-visible views per back buffer in flight: the picture, the EASU texture, then (S13a) up to 8 layers.
+        // The shader-visible views per back buffer in flight: the picture, the EASU texture, the RCAS texture of a held output
+        // (perf/core-igpu, frame::upscaleLines), then (S13a) up to 8 layers.
         constexpr UINT kLayerViews = 8;
-        constexpr UINT kViewsPerBuffer = 2u + kLayerViews;
+        constexpr UINT kFixedViews = 3u;
+        constexpr UINT kViewsPerBuffer = kFixedViews + kLayerViews;
 
         // (S13a) A layer (nr_core.h Layer): its texture, NT handle, and the fence value of the last present that drew it.
         struct LayerTexture
@@ -241,8 +244,10 @@ float4 psRcas(V v) : SV_Target
             LayerTexture layers[kLayers];
             UINT layerViews = 0; // (this present's layer views so far)
             UINT presentBuffer = 0; // (the back buffer this present draws)
-            ID3D12Resource *mid = nullptr; // (EASU's output, the destination's size)
+            ID3D12Resource *mid = nullptr; // (EASU's output, the destination's size - or the held size)
             UINT midW = 0, midH = 0;
+            ID3D12Resource *out = nullptr; // (perf/core-igpu: RCAS's output at the held size, stretched to the destination)
+            UINT outW = 0, outH = 0;
             ID3D12Resource *readback = nullptr;
             UINT64 readbackSize = 0;
             uint64_t presents = 0, overlays = 0;
@@ -383,10 +388,10 @@ float4 psRcas(V v) : SV_Target
             {
                 D3D12_DESCRIPTOR_HEAP_DESC hd{};
                 hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-                hd.NumDescriptors = kBuffers + 1u; // (+ the EASU texture)
+                hd.NumDescriptors = kBuffers + 2u; // (+ the EASU texture, the held output's RCAS texture)
                 D3D12_DESCRIPTOR_HEAP_DESC sh{};
                 sh.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-                sh.NumDescriptors = kViewsPerBuffer * kBuffers; // (per back buffer in flight: the picture, the EASU texture, layers)
+                sh.NumDescriptors = kViewsPerBuffer * kBuffers; // (per back buffer in flight: the picture, the EASU and RCAS textures, layers)
                 sh.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
                 if (FAILED(c.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&c.rtvHeap))) ||
                     FAILED(c.device->CreateDescriptorHeap(&sh, IID_PPV_ARGS(&c.srvHeap))))
@@ -470,12 +475,15 @@ float4 psRcas(V v) : SV_Target
             return makeTargets(c);
         }
 
-        bool midFor(Chain &c, UINT w, UINT h)
+        // A pass texture of w x h: slot 0 the EASU texture (c.mid), 1 the held output's RCAS texture (c.out).
+        bool targetFor(Chain &c, int slot, UINT w, UINT h)
         {
-            if (c.mid && c.midW == w && c.midH == h)
+            ID3D12Resource *&r = slot == 0 ? c.mid : c.out;
+            UINT &rw = slot == 0 ? c.midW : c.outW, &rh = slot == 0 ? c.midH : c.outH;
+            if (r && rw == w && rh == h)
                 return true;
             waitIdle(c);
-            release(c.mid);
+            release(r);
             D3D12_RESOURCE_DESC td{};
             td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
             td.Width = w;
@@ -488,13 +496,13 @@ float4 psRcas(V v) : SV_Target
             D3D12_HEAP_PROPERTIES hp{};
             hp.Type = D3D12_HEAP_TYPE_DEFAULT;
             if (FAILED(c.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
-                                                         IID_PPV_ARGS(&c.mid))))
+                                                         IID_PPV_ARGS(&r))))
                 return false;
             D3D12_CPU_DESCRIPTOR_HANDLE rtv = c.rtvHeap->GetCPUDescriptorHandleForHeapStart();
-            rtv.ptr += static_cast<SIZE_T>(kBuffers) * c.rtvStep;
-            c.device->CreateRenderTargetView(c.mid, nullptr, rtv);
-            c.midW = w;
-            c.midH = h;
+            rtv.ptr += static_cast<SIZE_T>(kBuffers + static_cast<UINT>(slot)) * c.rtvStep;
+            c.device->CreateRenderTargetView(r, nullptr, rtv);
+            rw = w;
+            rh = h;
             return true;
         }
 
@@ -558,10 +566,13 @@ float4 psRcas(V v) : SV_Target
         const float sw = rq.src[2] > 0.0f ? rq.src[2] : static_cast<float>(pw), sh = rq.src[2] > 0.0f ? rq.src[3] : static_cast<float>(ph);
         const float dx = rq.dst[2] > 0.0f ? rq.dst[0] : 0.0f, dy = rq.dst[2] > 0.0f ? rq.dst[1] : 0.0f;
         const float dw = rq.dst[2] > 0.0f ? rq.dst[2] : static_cast<float>(c.width), dh = rq.dst[2] > 0.0f ? rq.dst[3] : static_cast<float>(c.height);
-        // (FSR 1 as on the GL side: only when enlarged by more than 1 %; otherwise the bilinear stretch)
-        const bool fsr = rq.upscaler == 1 && dw > sw * 1.01f && dh > sh * 1.01f;
-        const UINT ow = static_cast<UINT>(std::lround(dw)), oh = static_cast<UINT>(std::lround(dh));
-        if (fsr && (ow == 0u || oh == 0u || !midFor(c, ow, oh)))
+        // (FSR 1 as on the GL side: only when enlarged by more than 1 %; otherwise the bilinear stretch. perf/core-igpu: its
+        // output held to frame::upscaleLines() - EASU and RCAS at the held size, then stretched to the destination - as there.)
+        int heldW = 0, heldH = 0;
+        const bool fsr = rq.upscaler == 1 && dw > sw * 1.01f && dh > sh * 1.01f && nr::frame::upscaleOutput(sw, sh, dw, dh, heldW, heldH);
+        const UINT ow = static_cast<UINT>(heldW), oh = static_cast<UINT>(heldH);
+        const bool held = fsr && (ow != static_cast<UINT>(std::lround(dw)) || oh != static_cast<UINT>(std::lround(dh)));
+        if (fsr && (ow == 0u || oh == 0u || !targetFor(c, 0, ow, oh) || (held && !targetFor(c, 1, ow, oh))))
             return false;
 
         const UINT index = c.swap->GetCurrentBackBufferIndex();
@@ -582,18 +593,26 @@ float4 psRcas(V v) : SV_Target
         c.layerViews = 0;
         c.presentBuffer = index;
         c.device->CreateShaderResourceView(picture, nullptr, cpu);
-        D3D12_GPU_DESCRIPTOR_HANDLE pictureSrv = gpu, midSrv = gpu;
+        D3D12_GPU_DESCRIPTOR_HANDLE pictureSrv = gpu, midSrv = gpu, outSrv = gpu;
         midSrv.ptr += c.srvStep;
+        outSrv.ptr += 2u * static_cast<UINT64>(c.srvStep);
         if (fsr)
         {
             D3D12_CPU_DESCRIPTOR_HANDLE m = cpu;
             m.ptr += c.srvStep;
             c.device->CreateShaderResourceView(c.mid, nullptr, m);
         }
+        if (held)
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE o = cpu;
+            o.ptr += 2u * static_cast<SIZE_T>(c.srvStep);
+            c.device->CreateShaderResourceView(c.out, nullptr, o);
+        }
         D3D12_CPU_DESCRIPTOR_HANDLE rtv = c.rtvHeap->GetCPUDescriptorHandleForHeapStart();
         rtv.ptr += static_cast<SIZE_T>(index) * c.rtvStep;
-        D3D12_CPU_DESCRIPTOR_HANDLE midRtv = c.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        D3D12_CPU_DESCRIPTOR_HANDLE midRtv = c.rtvHeap->GetCPUDescriptorHandleForHeapStart(), outRtv = midRtv;
         midRtv.ptr += static_cast<SIZE_T>(kBuffers) * c.rtvStep;
+        outRtv.ptr += static_cast<SIZE_T>(kBuffers + 1u) * c.rtvStep;
 
         ID3D12Resource *back = c.buffers[index];
         barrier(l, back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -620,15 +639,34 @@ float4 psRcas(V v) : SV_Target
             l->SetGraphicsRootDescriptorTable(1, pictureSrv);
             l->DrawInstanced(3, 1, 0, 0);
             barrier(l, c.mid, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            // ... then RCAS from it, 1:1, into the destination rect.
+            // ... then RCAS from it, 1:1, into the destination rect (held: into the RCAS texture, then stretched to it).
             const float rc[8] = {0.0f, 0.0f, static_cast<float>(ow), static_cast<float>(oh), sharp, 0.0f, 0.0f, 0.0f};
-            l->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-            l->RSSetViewports(1, &dstView);
-            l->RSSetScissorRects(1, &all);
+            if (held)
+            {
+                barrier(l, c.out, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                l->OMSetRenderTargets(1, &outRtv, FALSE, nullptr);
+            }
+            else
+            {
+                l->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+                l->RSSetViewports(1, &dstView);
+                l->RSSetScissorRects(1, &all);
+            }
             l->SetPipelineState(c.rcas);
             l->SetGraphicsRoot32BitConstants(0, 8, rc, 0);
             l->SetGraphicsRootDescriptorTable(1, midSrv);
             l->DrawInstanced(3, 1, 0, 0);
+            if (held)
+            {
+                barrier(l, c.out, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                l->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+                l->RSSetViewports(1, &dstView);
+                l->RSSetScissorRects(1, &all);
+                l->SetPipelineState(c.bilinear);
+                l->SetGraphicsRoot32BitConstants(0, 8, rc, 0);
+                l->SetGraphicsRootDescriptorTable(1, outSrv);
+                l->DrawInstanced(3, 1, 0, 0);
+            }
         }
         else
         {
@@ -810,7 +848,7 @@ float4 psRcas(V v) : SV_Target
                 told = true;
                 return;
             }
-            const UINT view = kViewsPerBuffer * (c.presentBuffer % kBuffers) + 2u + c.layerViews++;
+            const UINT view = kViewsPerBuffer * (c.presentBuffer % kBuffers) + kFixedViews + c.layerViews++;
             D3D12_CPU_DESCRIPTOR_HANDLE cpu = c.srvHeap->GetCPUDescriptorHandleForHeapStart();
             D3D12_GPU_DESCRIPTOR_HANDLE gpu = c.srvHeap->GetGPUDescriptorHandleForHeapStart();
             cpu.ptr += static_cast<SIZE_T>(view) * c.srvStep;

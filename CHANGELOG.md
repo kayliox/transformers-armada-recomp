@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 1.0.7
+
+**Fixed**
+- Built-in graphics (Intel UHD / Iris, AMD APUs) are no longer treated as a card with 128 MB of video memory. The game now counts the shared memory Windows gives them, so texture pack images are no longer cut down to 1024 pixels. The quality preset stays on Low there.
+- On a busy built-in graphics chip with a fixed-refresh screen, the screen was sometimes reported as FreeSync / G-Sync and then as fixed again. It is now reported as variable only when its refresh really follows the game.
+- Green flashes while the F1 menu is open on built-in graphics: the automatic render scale no longer changes while the menu is open.
+- Low now uses the cheapest trees setting (Console, as on the PS2).
+
+**New**
+- After a restart for a setting, the menu reopens where you were.
+
+**Changed**
+- Built-in graphics (Intel UHD and similar): the native renderer runs faster on large screens. FSR 1 now enlarges the picture to at most 1080 lines and the screen stretches it the rest of the way, instead of doing all of its work at the window's full size. On an Intel UHD 630 at 2560x1440 this took the game from 21 to 23.5 frames a second in the Amazon. The new setting F1 > Graphics > "Upscaler output" sets the size (Full, 1440p, 1080p, 900p, 720p); graphics cards keep Full.
+- HD textures and texture packs appear sooner on PCs with 4 to 10 processor threads: more of them are loaded at once, and the ones that just came into view go first. On a six-core PC the wait for a newly seen texture went from about 1.1 s to 0.6 s (the slowest from 2.7 s to 1.0 s).
+
+**Removed**
+- The software renderer option (it no longer worked); the game always uses the native renderer.
+
 ## 1.0.6
 
 **Fixed**

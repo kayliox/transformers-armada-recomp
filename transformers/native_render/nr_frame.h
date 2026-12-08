@@ -313,6 +313,40 @@ namespace nr::frame
     }
     inline void setUpscaler(int mode) { g_upscaler.store(std::clamp(mode, 0, 2), std::memory_order_relaxed); }
     inline bool fsrOn() { return upscalerMode() != 0; }
+    // (perf/core-igpu) FSR 1's output held to at most this many lines (TF_NATIVE_UPSCALE_LINES, the F1 setting "Upscaler
+    // output", live; 0 = the window's full size, as before). Above it the upscaled picture is stretched to the window by the
+    // screen's plain bilinear step: on built-in graphics FSR's two passes at the window's full size (2434x1369 on a 1440p
+    // screen) were a fixed cost the render scale could not lower. graphics_driver::defaultFor gives 1080 on built-in or
+    // low-end graphics, 0 (full size) elsewhere. Shared by the GL window (nr_present.cpp) and the core's swap chain.
+    inline std::atomic<int> g_upscaleLines{-1};
+    inline int upscaleLines()
+    {
+        int v = g_upscaleLines.load(std::memory_order_relaxed);
+        if (v < 0)
+        {
+            const char *e = std::getenv("TF_NATIVE_UPSCALE_LINES");
+            int expected = -1;
+            g_upscaleLines.compare_exchange_strong(expected, e && *e ? std::max(0, std::atoi(e)) : 0);
+            v = g_upscaleLines.load(std::memory_order_relaxed);
+        }
+        return v;
+    }
+    inline void setUpscaleLines(int lines) { g_upscaleLines.store(std::max(0, lines), std::memory_order_relaxed); }
+    // The size FSR 1 draws at for a destination of dstW x dstH: the destination itself, or held to upscaleLines() (same
+    // shape). False when the held size would not enlarge the source by more than 1 % - then FSR is not worth its passes.
+    inline bool upscaleOutput(float srcW, float srcH, float dstW, float dstH, int &ow, int &oh)
+    {
+        float w = dstW, h = dstH;
+        const int lines = upscaleLines();
+        if (lines >= 240 && h > static_cast<float>(lines) * 1.01f)
+        {
+            w = dstW * static_cast<float>(lines) / dstH;
+            h = static_cast<float>(lines);
+        }
+        ow = static_cast<int>(w + 0.5f);
+        oh = static_cast<int>(h + 0.5f);
+        return ow > 0 && oh > 0 && w > srcW * 1.01f && h > srcH * 1.01f;
+    }
     inline float sharpenAmount()
     {
         // (TODO 295: while FSR 1 enlarges the picture its RCAS sharpens it - PR #23's CAS here would sharpen it twice; TODO 299:

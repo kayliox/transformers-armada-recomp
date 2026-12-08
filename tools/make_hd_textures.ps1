@@ -381,7 +381,8 @@ function Get-LowEndGraphics {
     if ($env:TF_HD_LOW_END -in "0", "1") { return @{ low = ($env:TF_HD_LOW_END -eq "1"); card = "(TF_HD_LOW_END)"; mb = 0 } }
     $gpuFile = Join-Path $Out ".gpu.json"
     if (Test-Path $gpuFile) {
-        try { $g = Get-Content $gpuFile -Raw | ConvertFrom-Json; return @{ low = [bool]$g.low_end; card = [string]$g.card; mb = [int64]$g.video_memory_mb } } catch {}
+        # (TODO 471: built-in graphics write their shared memory as video_memory_mb and the token share as own_video_memory_mb)
+        try { $g = Get-Content $gpuFile -Raw | ConvertFrom-Json; $own = if ($null -ne $g.own_video_memory_mb) { [int64]$g.own_video_memory_mb } else { [int64]$g.video_memory_mb }; return @{ low = [bool]$g.low_end; card = [string]$g.card; mb = $own } } catch {}
     }
     $best = $null
     foreach ($k in Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue) {

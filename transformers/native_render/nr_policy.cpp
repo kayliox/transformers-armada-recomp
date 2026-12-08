@@ -2,6 +2,7 @@
 // from the backend's video memory figure, one set of rules for Direct3D 12 and Vulkan.
 #include "nr_policy.h"
 #include "nr_backend.h"
+#include "nr_uma.h"
 
 #include <algorithm>
 #include <atomic>
@@ -64,12 +65,15 @@ namespace nr::policy
         const bool chosen = level >= 0;
         const std::optional<uint64_t> known = memoryMB();
         const uint64_t mb = known.value_or(0u);
+        // (TODO 471) Built-in graphics: Low whatever its shared memory - the preset follows the GPU's speed there, and its
+        // memory figure is the shared RAM now (nr_uma.h), no longer the token 128 MB that made it Low before.
+        const bool builtIn = uma::flag().load() == 1;
         if (!chosen)
-            level = mb == 0u ? 2 : mb < 3000u ? 0 : mb < 5000u ? 1 : mb < 10000u ? 2 : 3;
+            level = builtIn ? 0 : mb == 0u ? 2 : mb < 3000u ? 0 : mb < 5000u ? 1 : mb < 10000u ? 2 : 3;
         return keep(kept, level, chosen || known.has_value(), [&](int q) {
             static const char *kNames[4] = {"Low", "Medium", "High", "Ultra"};
-            std::fprintf(stderr, "[native render] quality %s (%s; %llu MB of video memory)\n", kNames[q], chosen ? "chosen" : "from the graphics card",
-                         static_cast<unsigned long long>(mb));
+            std::fprintf(stderr, "[native render] quality %s (%s; %llu MB of video memory)\n", kNames[q],
+                         chosen ? "chosen" : builtIn ? "built-in graphics" : "from the graphics card", static_cast<unsigned long long>(mb));
         });
     }
 
@@ -91,7 +95,10 @@ namespace nr::policy
         const uint64_t mb = known.value_or(0u);
         static const uint32_t kPresetCap[4] = {1024u, 2048u, 2048u, 0u};
         const uint32_t byMemory = mb == 0u ? 0u : mb < 3000u ? 1024u : mb < 5000u ? 2048u : 0u, byPreset = kPresetCap[qualityPreset()];
-        const uint32_t c = set ? static_cast<uint32_t>(std::max(0, std::atoi(e))) : !byMemory ? byPreset : !byPreset ? byMemory : std::min(byMemory, byPreset);
+        // (TODO 471) Built-in graphics: by its shared memory alone - the Low preset's 1024 stood for a small card's memory, and
+        // built-in graphics are on Low for their speed, not their memory.
+        const bool builtIn = uma::flag().load() == 1 && byMemory != 0u;
+        const uint32_t c = set ? static_cast<uint32_t>(std::max(0, std::atoi(e))) : builtIn ? byMemory : !byMemory ? byPreset : !byPreset ? byMemory : std::min(byMemory, byPreset);
         return keep(kept, c, set || known.has_value(), [&](uint32_t cap) {
             std::fprintf(stderr, "[native render] large images: %llu MB of video memory -> %s%s\n", static_cast<unsigned long long>(mb),
                          cap ? ("at most " + std::to_string(cap) + " texels a side").c_str() : "as made", set ? " (TF_HIRES_MAX)" : "");

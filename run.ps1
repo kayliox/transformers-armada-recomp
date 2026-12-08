@@ -79,7 +79,7 @@ if ($DumpSound) { $env:PS2X_AUDIO_DUMP = Join-Path $runs "$Name.wav" } else { Re
 $callerGpu = $env:PS2X_GPU         # (both given back once the game is started: a later start
 $callerScale = $env:PS2X_GPU_SCALE #  from this shell decides for itself)
 if ($Gpu) { $env:PS2X_GPU = "1" }
-if ($Software) { $env:PS2X_GPU = "0" }
+if ($Software) { $env:PS2X_GPU = "0"; $env:TF_ALLOW_EMULATED = "1" } # (TODO 474: the game honours PS2X_GPU=0 only with TF_ALLOW_EMULATED=1)
 # (-Settings: as the game starts on its own - the settings file, else the game's defaults.)
 if ($Scale) { $env:PS2X_GPU_SCALE = $Scale } elseif (-not $env:PS2X_GPU_SCALE -and -not $Settings) { $env:PS2X_GPU_SCALE = "1" }
 if ($Fullscreen) { $env:PS2X_FULLSCREEN = "1" } else { Remove-Item Env:PS2X_FULLSCREEN -ErrorAction SilentlyContinue }

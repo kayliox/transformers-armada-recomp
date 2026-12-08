@@ -17,6 +17,7 @@
 #include "nr_pace.h"
 #include "nr_glshare.h"
 #include "nr_policy.h"
+#include "nr_uma.h" // (TODO 471: built-in graphics' shared memory)
 #include "nr_taa.h"
 #include "nr_pipeline_seed.h" // (TODO 317: the pipelines a first run makes ahead)
 #include "nr_core.h" // (the thread placement hook: the core includes nothing of the runtime)
@@ -7932,9 +7933,18 @@ void CsWrite(uint3 id : SV_DispatchThreadID)
                 IDXGIAdapter1 *adapter = nullptr;
                 if (SUCCEEDED(factory->EnumAdapters1(0, &adapter)))
                 {
-                    DXGI_ADAPTER_DESC1 desc{};
-                    if (SUCCEEDED(adapter->GetDesc1(&desc)))
-                        out = static_cast<uint64_t>(desc.DedicatedVideoMemory) >> 20;
+                    // (TODO 471) Built-in graphics: the shared memory Windows lets it have, not the BIOS's token share
+                    // (nr_uma.h); a card with its own memory: DedicatedVideoMemory, as before.
+                    const uma::Adapter a = uma::read(adapter);
+                    out = uma::policyMB(a);
+                    const bool shared = uma::isUma(a);
+                    uma::flag().store(shared ? 1 : 0);
+                    if (shared)
+                        std::fprintf(stderr, "[native render] built-in graphics (shared memory): %llu MB counted as its video memory "
+                                             "(%llu MB its own, %llu MB shared, Windows' budget %llu MB, RAM %llu MB)\n",
+                                     static_cast<unsigned long long>(out), static_cast<unsigned long long>(a.dedicatedMB),
+                                     static_cast<unsigned long long>(a.sharedMB), static_cast<unsigned long long>(a.localBudgetMB),
+                                     static_cast<unsigned long long>(a.ramMB));
                     adapter->Release();
                 }
                 factory->Release();

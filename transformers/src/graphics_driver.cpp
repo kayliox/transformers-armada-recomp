@@ -1,6 +1,7 @@
 // The graphics card's driver: which one, and whether it is known to be too old (graphics_driver.h, TODO 290).
 
 #include "graphics_driver.h"
+#include "nr_uma.h" // (TODO 471)
 
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +30,10 @@ namespace graphics_driver
             uint32_t vendor = 0;
             std::string name;
             uint64_t dedicatedMB = 0;             // (its own video memory; built-in graphics: a token 128 MB or so)
+            // (TODO 471) The memory the HD tools are told of: dedicatedMB, or on built-in graphics (UMA) the shared memory
+            // Windows lets it have (nr_uma.h). Low end is still judged by dedicatedMB: built-in graphics stay low end.
+            uint64_t policyMB = 0;
+            bool builtIn = false;
             uint32_t version[4] = {0, 0, 0, 0}; // (the user-mode driver's: 27.20.100.9565)
             bool known = false;                  // (the version could be read)
             // (TODO 356) No real graphics card was found: only Microsoft's own display adapters (the Basic Render
@@ -83,6 +88,13 @@ namespace graphics_driver
                             WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name) - 1, nullptr, nullptr);
                             out.name = name;
                             out.dedicatedMB = static_cast<uint64_t>(desc.DedicatedVideoMemory) >> 20;
+                        }
+                        {
+                            const nr::uma::Adapter a = nr::uma::read(adapter);
+                            out.builtIn = nr::uma::isUma(a);
+                            out.policyMB = nr::uma::policyMB(a);
+                            if (std::getenv("TF_UMA_TEST"))
+                                out.dedicatedMB = a.dedicatedMB; // (tests: the faked adapter's own memory too)
                         }
                         LARGE_INTEGER umd{};
                         // (DXGI answers this one question with the user-mode driver's version: major.minor in the high
@@ -158,9 +170,18 @@ namespace graphics_driver
         // scale starts at 67% and the dynamic render scale (dynamic_scale.h) holds the rate between 67 and 50%; false (the
         // fallback): a fixed 54%.
         constexpr bool kLowEndDynamic = true;
-        constexpr LowEndDefault kLowEndDefaults[] = {{"TF_DRAW_DISTANCE", "1"}, {"TF_ENEMY_DETAIL", "1"}, {"PS2X_GPU_MSAA", "0"},
+        // (TODO 476) and the Trees row's cheapest step, Console (Forest distance 1x, Far trees flat), as the F1 Low preset
+        // sets it.
+        constexpr LowEndDefault kLowEndDefaults[] = {{"TF_DRAW_DISTANCE", "1"}, {"TF_FOREST_DISTANCE", "1"}, {"TF_FOREST_SPRITES", "0"},
+                                                   {"TF_ENEMY_DETAIL", "1"}, {"PS2X_GPU_MSAA", "0"},
                                                    {"TF_NATIVE_AA", "0"}, {"TF_NATIVE_RENDER_SCALE", kLowEndDynamic ? "67" : "54"},
-                                                   {"TF_NATIVE_UPSCALER", "fsr1"}};
+                                                   {"TF_NATIVE_UPSCALER", "fsr1"},
+                                                   // (perf/core-igpu: FSR 1's output held to 1080 lines, the screen stretching the
+                                                   // rest - its two passes at a 1440p window's full size cost the UHD 630 several ms)
+                                                   {"TF_NATIVE_UPSCALE_LINES", "1080"},
+                                                   // (TODO 476) the Low preset's quality by name: Automatic picks Low on these anyway, but
+                                                   // F1 read "auto" as not the Low preset and showed Preset "Custom"
+                                                   {"TF_NATIVE_QUALITY", "low"}};
     }
 
     const char *defaultFor(const char *key, const char *normal)
@@ -238,8 +259,11 @@ namespace graphics_driver
             if (c != '"' && c != '\\')
                 name += c;
         char text[512];
-        std::snprintf(text, sizeof(text), "{\"card\": \"%s\", \"vendor\": %u, \"video_memory_mb\": %llu, \"low_end\": %s}\n",
-                      name.c_str(), i.vendor, static_cast<unsigned long long>(i.dedicatedMB), lowEnd() ? "true" : "false");
+        // (TODO 471: built-in graphics' shared memory, not the BIOS's token share; "own_video_memory_mb" the token share)
+        std::snprintf(text, sizeof(text),
+                      "{\"card\": \"%s\", \"vendor\": %u, \"video_memory_mb\": %llu, \"own_video_memory_mb\": %llu, \"built_in\": %s, \"low_end\": %s}\n",
+                      name.c_str(), i.vendor, static_cast<unsigned long long>(i.builtIn ? i.policyMB : i.dedicatedMB),
+                      static_cast<unsigned long long>(i.dedicatedMB), i.builtIn ? "true" : "false", lowEnd() ? "true" : "false");
         const std::string path = hdDir + "/.gpu.json";
         if (FILE *f = std::fopen(path.c_str(), "wb"))
         {
@@ -257,7 +281,12 @@ namespace graphics_driver
             return;
         done = true;
         const Info &i = info();
-        if (i.known)
+        if (i.known && i.builtIn && !i.softwareOnly)
+            std::fprintf(stderr, "[graphics] %s, driver %u.%u.%u.%u, built-in graphics: %llu MB of shared memory counted (%llu MB its own)%s\n",
+                         i.name.empty() ? "unknown card" : i.name.c_str(), i.version[0], i.version[1], i.version[2], i.version[3],
+                         static_cast<unsigned long long>(i.policyMB), static_cast<unsigned long long>(i.dedicatedMB),
+                         lowEnd() ? ": built-in or low-end graphics, no HD textures made here" : "");
+        else if (i.known)
             std::fprintf(stderr, "[graphics] %s, driver %u.%u.%u.%u, %llu MB of its own video memory%s\n",
                          i.name.empty() ? "unknown card" : i.name.c_str(), i.version[0], i.version[1], i.version[2], i.version[3],
                          static_cast<unsigned long long>(i.dedicatedMB),

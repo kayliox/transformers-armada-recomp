@@ -1,0 +1,76 @@
+Subject: [PATCH] Runtime: late vertical-blank wakes are not a variable refresh
+
+The vblank watcher took a screen as variable (FreeSync / G-Sync) when its wakes missed the mode's clock. On a busy built-in
+GPU (an Intel UHD 630 on a fixed 59 Hz HDMI screen, 97% busy) the waits wake late now and then: each late wake stretches one
+interval and shortens the next, so the intervals miss the clock while the wakes themselves keep one phase of the period. The
+same session logged "variable", then "fixed". Now "variable" also needs the wakes' phases spread: three quarters of them
+within 0.35 of a period of each other is a fixed clock. TF_VRR_PHASE_CHECK=0: the intervals alone, as before.
+
+diff --git a/ps2xRuntime/src/lib/ps2_host_display.cpp b/ps2xRuntime/src/lib/ps2_host_display.cpp
+index c472225..6f8efb1 100644
+--- a/ps2xRuntime/src/lib/ps2_host_display.cpp
++++ b/ps2xRuntime/src/lib/ps2_host_display.cpp
+@@ -295,6 +295,28 @@ namespace ps2_host_display
+             return 0.0;
+         }
+ 
++        // (TODO 472) Whether the wakes keep one phase of `period`: three quarters of them within 0.35 of a period of
++        // each other on the circle (late wakes only push a wake later, never earlier).
++        bool phaseLocked(const double *wakes, size_t n, double period)
++        {
++            if (n < 8u || period <= 0.0)
++                return false;
++            std::array<double, 64> phase{};
++            for (size_t i = 0; i < n; ++i)
++            {
++                const double p = std::fmod(wakes[i], period) / period;
++                phase[i] = p < 0.0 ? p + 1.0 : p;
++            }
++            std::sort(phase.begin(), phase.begin() + static_cast<std::ptrdiff_t>(n));
++            for (size_t i = 0; i < n; ++i)
++                phase[n + i] = phase[i] + 1.0; // (the circle, unrolled once)
++            const size_t want = (n * 3u + 3u) / 4u;
++            for (size_t i = 0; i < n; ++i)
++                if (phase[i + want - 1u] - phase[i] <= 0.35)
++                    return true;
++            return false;
++        }
++
+         void watchVBlanks()
+         {
+             SetThreadDescription(GetCurrentThread(), L"VBlankWatch");
+@@ -305,6 +327,11 @@ namespace ps2_host_display
+             Clock::time_point checked{}, modeChecked{};
+             std::array<double, 32> intervals{};
+             size_t intervalCount = 0u;
++            // (TODO 472) The wakes' own times (seconds from the watcher's start), with the intervals: a screen on a
++            // fixed clock whose waits wake late now and then (a busy built-in GPU, its driver's interrupts late)
++            // keeps its wakes in one phase of the mode's period; a variable one does not.
++            std::array<double, 32> wakes{};
++            const Clock::time_point watchStart = Clock::now();
+             Clock::time_point last{};
+             uint64_t count = 0u;
+             uint32_t quick = 0u;
+@@ -374,6 +401,7 @@ namespace ps2_host_display
+                     const double interval = std::chrono::duration<double>(at - last).count();
+                     if (interval > 0.002 && interval < 0.05)
+                     {
++                        wakes[intervalCount % wakes.size()] = std::chrono::duration<double>(at - watchStart).count();
+                         intervals[intervalCount++ % intervals.size()] = interval;
+                         quick = 0u;
+                     }
+@@ -414,6 +442,14 @@ namespace ps2_host_display
+                         onClock += (whole >= 1.0 && whole <= 2.0 && std::fabs(periods - whole) <= 0.04 * whole) ? 1u : 0u;
+                     }
+                     variable = onClock * 4u < n * 3u;
++                    // (TODO 472) Late wakes are not a variable refresh: the ThinkCentre's UHD 630 on a fixed 59 Hz
++                    // HDMI screen, its GPU 97% busy, read "variable" for seconds at a time, then "fixed" again. Each
++                    // late wake stretches one interval and shortens the next, so the intervals miss the clock while
++                    // the wakes themselves still sit in one phase of the period. Variable only when no 0.35 of the
++                    // period holds three quarters of the wakes' phases. TF_VRR_PHASE_CHECK=0: the intervals alone.
++                    static const bool phaseCheck = !(std::getenv("TF_VRR_PHASE_CHECK") && *std::getenv("TF_VRR_PHASE_CHECK") == '0');
++                    if (variable && phaseCheck)
++                        variable = !phaseLocked(wakes.data(), n, period);
+                 }
+                 std::lock_guard<std::mutex> lock(g_watchMutex);
+                 g_watched.vblank = at;
