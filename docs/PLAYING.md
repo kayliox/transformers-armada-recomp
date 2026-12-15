@@ -1,6 +1,6 @@
 # Player guide
 
-Everything you need to install, set up and play the PC port.
+Everything you need to install, set up and play the recomp.
 
 - [What you need](#what-you-need)
 - [Install](#install)
@@ -27,8 +27,8 @@ Something not working? See [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
 The setup installs the rest: Git, Python and the Visual Studio C++ build tools. Windows may ask for permission.
 
-On Linux or a Steam Deck, the game also builds natively, without Windows or Proton: see
-[README.md's "Linux and Steam Deck (native)"](../README.md#linux-and-steam-deck-native). [Your files](#your-files)
+On Linux or a Steam Deck, the game also builds without Windows or Proton: see
+[README.md's "Linux and Steam Deck"](../README.md#linux-and-steam-deck). [Your files](#your-files)
 below shows where each layout keeps its files.
 
 ## Install

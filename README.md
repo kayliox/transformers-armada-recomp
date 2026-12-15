@@ -1,12 +1,17 @@
 <p align="center">
-  <img src="docs/images/hero.jpg" alt="Optimus Prime on the jungle path in Amazon Basin, native renderer at 21:9" width="100%">
+  <img src="docs/images/hero.jpg" alt="Optimus Prime on the jungle path in Amazon Basin, Direct3D 12 renderer at 21:9" width="100%">
 </p>
 
-<h1 align="center">Transformers (PS2): PC Port</h1>
+<h1 align="center">Transformers (PS2): Static Recompilation</h1>
+
+<p align="center">
+  <b>Part of Project: Matrix</b>, the project that brings this game to PC. This repository holds the <b>recomp</b> build.<br>
+  A second build, made from a full <b>decompilation</b> of the game, is on its way. <a href="#project-matrix">What that means</a>
+</p>
 
 <p align="center">
   The 2004 PlayStation 2 game <i>Transformers</i> (released in North America as
-  <i>Transformers Armada: Prelude to Energon</i>), recompiled into a native Windows game.
+  <i>Transformers Armada: Prelude to Energon</i>), statically recompiled to run on Windows and Linux.
 </p>
 
 <p align="center">
@@ -18,7 +23,7 @@
 </p>
 
 <p align="center">
-  <b>This port is free, and it stays free.</b><br>
+  <b>This project is free, and it stays free.</b><br>
   Every coffee goes back into the project: test hardware, tools and hosting.<br>
   If you enjoy it, a coffee helps keep it going.*<br><br>
   <a href="https://buymeacoffee.com/kayliox"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy me a coffee (optional, see the note at the bottom)" height="80"></a>
@@ -54,7 +59,7 @@
 
 ## What you get
 
-- **A native PC game.** The game's own code runs as a Windows program. No emulator to set up.
+- **A static recompilation.** The game's PS2 code is translated ahead of time into a Windows program. No emulator to set up.
 - **A new Direct3D 12 renderer** with high resolutions, anti-aliasing, supersampling and sharp textures.
 - **Widescreen and ultrawide:** 16:9, 21:9 and wider, with the HUD at the screen edges and a field of view slider.
 - **High frame rates:** smooth motion up to your screen's refresh rate. The game always runs at its true speed.
@@ -62,41 +67,41 @@
 - **HD textures**, made on your own graphics card from your own disc.
 - **Sharp text and new button prompts** for PlayStation, Xbox and keyboard.
 - **Keyboard and mouse**, DualSense, DualShock 4 and Xbox controllers, all at the same time.
-- **Native PC sound**, a settings menu (F1), photo mode (F8) and built-in updates.
+- **Sound without PS2 emulation**, a settings menu (F1), photo mode (F8) and built-in updates.
 
-## The PS2 and the PC port
+## The PS2 and the recomp
 
 Each pair shows the same place. On the left, the original game as it looks on the PlayStation 2 (4:3).
-On the right, the PC port at 21:9 with every graphics setting at its maximum.
+On the right, the recomp at 21:9 with every graphics setting at its maximum.
 
 <table>
   <tr>
     <th>PlayStation 2</th>
-    <th>PC port, 21:9, Ultra</th>
+    <th>Recomp, 21:9, Ultra</th>
   </tr>
   <tr>
     <td width="36%"><img src="docs/images/ps2-hq.jpg" width="100%" alt="The Autobot HQ on the PS2"></td>
-    <td width="64%"><img src="docs/images/pc-hq.jpg" width="100%" alt="The Autobot HQ in the PC port at 21:9"></td>
+    <td width="64%"><img src="docs/images/pc-hq.jpg" width="100%" alt="The Autobot HQ in the recomp at 21:9"></td>
   </tr>
   <tr>
     <td width="36%"><img src="docs/images/ps2-minicons.jpg" width="100%" alt="The HQ Mini-Con menu on the PS2"></td>
-    <td width="64%"><img src="docs/images/pc-minicons.jpg" width="100%" alt="The HQ Mini-Con menu in the PC port at 21:9"></td>
+    <td width="64%"><img src="docs/images/pc-minicons.jpg" width="100%" alt="The HQ Mini-Con menu in the recomp at 21:9"></td>
   </tr>
   <tr>
     <td width="36%"><img src="docs/images/ps2-globe.jpg" width="100%" alt="The mission globe, Amazon selected on the PS2"></td>
-    <td width="64%"><img src="docs/images/pc-globe.jpg" width="100%" alt="The mission globe, Amazon selected in the PC port at 21:9"></td>
+    <td width="64%"><img src="docs/images/pc-globe.jpg" width="100%" alt="The mission globe, Amazon selected in the recomp at 21:9"></td>
   </tr>
   <tr>
     <td width="36%"><img src="docs/images/ps2-gate.jpg" width="100%" alt="The warp gate to Amazon Basin on the PS2"></td>
-    <td width="64%"><img src="docs/images/pc-gate.jpg" width="100%" alt="The warp gate to Amazon Basin in the PC port at 21:9"></td>
+    <td width="64%"><img src="docs/images/pc-gate.jpg" width="100%" alt="The warp gate to Amazon Basin in the recomp at 21:9"></td>
   </tr>
   <tr>
     <td width="36%"><img src="docs/images/ps2-jungle.jpg" width="100%" alt="The jungle path in Amazon Basin on the PS2"></td>
-    <td width="64%"><img src="docs/images/pc-jungle.jpg" width="100%" alt="The same jungle path in the PC port at 21:9"></td>
+    <td width="64%"><img src="docs/images/pc-jungle.jpg" width="100%" alt="The same jungle path in the recomp at 21:9"></td>
   </tr>
   <tr>
     <td width="36%"><img src="docs/images/ps2-pause.jpg" width="100%" alt="The pause menu in Amazon Basin on the PS2"></td>
-    <td width="64%"><img src="docs/images/pc-pause.jpg" width="100%" alt="The pause menu in Amazon Basin in the PC port at 21:9"></td>
+    <td width="64%"><img src="docs/images/pc-pause.jpg" width="100%" alt="The pause menu in Amazon Basin in the recomp at 21:9"></td>
   </tr>
 </table>
 
@@ -130,6 +135,33 @@ Press **F1** at any time. Most settings change at once, while you play.
 <p align="center">
   <img src="docs/images/menu-graphics.jpg" width="100%" alt="The F1 menu, Graphics page">
 </p>
+
+## Project: Matrix
+
+**Project: Matrix** is the whole effort to bring this game to PC. It has two builds:
+
+| | Recomp (this repository) | Decomp build (in development) |
+|---|---|---|
+| **How it is made** | The PS2 program, translated to C++ by a tool | The game's source code, rebuilt from the original program |
+| **Runs on** | A runtime that stands in for the PS2's hardware | The PC directly, with nothing of the PS2 in between |
+| **Status** | Released. You can play it today | Being tested by a small group. Public release to come |
+
+The decomp build is planned as a big step up: a new renderer with dynamic shadows and ray tracing, better speed,
+online co-op and support for mods. It will have its own download, and it will need your own disc too.
+
+The recomp stays available.
+
+## Limits of the recomp
+
+The recomp plays the whole game, but it still carries part of the PlayStation 2 with it:
+
+- **The PS2's processor is still imitated.** The translated code works on the console's registers and 32 MB of memory,
+  so it costs more processor time than a normal PC game.
+- **Graphics start from the PS2's drawing commands.** The Direct3D 12 renderer reads them and redraws them in high
+  quality. That limits new effects, such as dynamic shadows or ray tracing.
+- **No mod support.** Texture packs work.
+
+These come from the method itself. Removing them is what the decomp build is for.
 
 ## Original PS2 bugs fixed
 
@@ -181,8 +213,8 @@ update then takes as long as the first build. The setup says all of this before 
   <img src="docs/images/setup-plan.jpg" width="70%" alt="The setup window: the disc image, the install folder, HD textures, and what the setup does: each program it installs, why, and the space and time in all">
 </p>
 
-**On Linux or a Steam Deck** the game can also run natively, without Windows: see
-[Linux and Steam Deck (native)](#linux-and-steam-deck-native) below.
+**On Linux or a Steam Deck** the game can also run without Windows or Proton: see
+[Linux and Steam Deck](#linux-and-steam-deck) below.
 
 ## Install
 
@@ -226,8 +258,8 @@ If you move or copy the game's folder, point the entry at `Transformers Armada.e
 
 **Steam Deck (the Windows build, under Proton)**
 
-These steps play the Windows build through Proton. The game also runs natively on Linux and SteamOS, without
-Proton: build it in a container and play it there, as in [Linux and Steam Deck (native)](#linux-and-steam-deck-native)
+These steps play the Windows build through Proton. The game also runs on Linux and SteamOS without
+Proton: build it in a container and play it there, as in [Linux and Steam Deck](#linux-and-steam-deck)
 below. For this Proton route, build the Windows version on a Windows PC first: its setup compiles the game from your
 disc.
 
@@ -251,11 +283,11 @@ Tips for the Deck:
 - In **F1 > Graphics**, the **Low** or **Medium** preset suits the Deck best.
 - The game checks for updates under Proton too (**F1 > About**) and says when a new version is out, but it cannot
   update itself there: building needs Windows. Update it on your Windows PC, then copy the folder again (step 2).
-- You can also run the game natively on the Deck, without Proton: see the next section.
+- You can also run the game on the Deck without Proton: see the next section.
 
-## Linux and Steam Deck (native)
+## Linux and Steam Deck
 
-The game also builds as a native Linux program, with both renderers: the native one (as on Windows, drawn through
+The game also builds as a Linux program, with both renderers: the new one (as on Windows, drawn through
 Vulkan) and "Emulated (PS2)". HD textures and sharp fonts work too: make them with `./tools/make_hd_textures.sh`.
 
 **On a Linux PC:**
@@ -356,11 +388,11 @@ old files stay in `transformers-armada-recomp` as they were.
 
 The game's PlayStation 2 program (MIPS code for the Emotion Engine) is translated to C++ ahead of time with
 [PS2Recomp](https://github.com/ran-j/PS2Recomp), then built into a Windows program. A runtime stands in for the
-console hardware. On top of that, this port replaces the PS2's graphics with a native Direct3D 12 renderer and its
-sound with native PC sound.
+console hardware. On top of that, the recomp replaces the PS2's graphics with a Direct3D 12 renderer and its
+sound with a PC sound mixer.
 
 The translation happens on your PC, from your disc. This repository holds only the recipe: the tools, the
-runtime and the port's own code.
+runtime and the recomp's own code.
 
 ## No game data
 
@@ -373,8 +405,8 @@ Issues and pull requests are welcome. See **[docs/CONTRIBUTING.md](docs/CONTRIBU
 
 ## Credits
 
-- **[PS2Recomp](https://github.com/ran-j/PS2Recomp)** by ran-j: the recompiler and runtime this port is built on (GPL-3.0).
-- **kayliox:** the PC port, the renderer and the sound.
+- **[PS2Recomp](https://github.com/ran-j/PS2Recomp)** by ran-j: the recompiler and runtime this recomp is built on (GPL-3.0).
+- **kayliox:** the recomp, the renderer and the sound.
 - **Jenvery:** the HQ frame-rate fix.
 - **TPepperoni666:** the stick response and the Xbox button prompts.
 - **galaxyawesome:** the ARM groundwork and the CPU thread placement setting.

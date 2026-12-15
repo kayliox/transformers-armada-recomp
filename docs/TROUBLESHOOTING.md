@@ -175,8 +175,8 @@ folder you installed into.
 
 ### Does it run on Linux, macOS or the Steam Deck?
 
-Linux and the Steam Deck run it natively: build and play it with `./setup.sh` and `./play.sh` (see
-[the native Linux section](../README.md#linux-and-steam-deck-native)). A Steam Deck can also run the Windows build
+Linux and the Steam Deck run it without Windows: build and play it with `./setup.sh` and `./play.sh` (see
+[the Linux section](../README.md#linux-and-steam-deck)). A Steam Deck can also run the Windows build
 through Proton. macOS is not supported.
 
 ### How much faster than the PS2 is it?
