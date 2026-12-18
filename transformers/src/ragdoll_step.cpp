@@ -32,6 +32,7 @@
 #include "runtime/ps2_memory.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -58,9 +59,33 @@ namespace ragdoll_step
             bool first = true;           // its first step still to come (a console frame's time: TODO 368)
             bool before = false;         // a step before the last: the blend's start
             bool shown = false;          // the particles hold the blend, `real` the simulation's own positions
+            bool kick = false;           // (TODO 906) Cybertron's throw-back set its velocity: the next frame steps at once
             std::vector<float> real, last, shown_; // (x y z a particle: the simulation's, the last step's start, what is shown)
         };
         std::unordered_map<uint32_t, Doll> g_dolls;
+
+        // TODO 906 (Unicron's Cybertron: touch the planet, or him, and the player stays in the ground for good above 30 fps).
+        // The Cybertron ragdoll (taTransformerStateRagdoll::DoPostUpdate 0x477700, state 11) throws the falling body back
+        // into space once it is inside 12200 units of the planet's centre and moving in: every particle's velocity set
+        // to 13000 units/s outwards (taRagDoll::SetJointVelocity 0x3C65F0: previous = position - v x step, from
+        // 0x477B88) and the shield's blue hit shown; the frames after, while the root still moves in (the velocity the
+        // state hands to the controller, (root now - root before) / dt) and is inside 22000, the throw is taken as over:
+        // LaunchTowardsUnicron + recover + PoweredGlide. On the console the next frame's step already moves the body
+        // out. Here the doll steps once a console frame and the frames between show the blend of the last two steps, a
+        // step behind: after the throw the shown root goes on falling for up to a console frame, the state reads that as
+        // "coming back", ends the throw at once still inside the planet's 12300, the actor update sends the player
+        // straight back into the Cybertron ragdoll (0x28E260), which falls and is thrown again - for good, in the ground.
+        // So a throw-back's velocity takes effect as on the console: (1) the game judged the fall and set `previous`
+        // (position - v x step) from the place shown (the blend); the simulation goes on from that place too, not from
+        // its own (up to a step further in: from there the throw's first step, only ~13% of it outwards, still ended
+        // inside the place shown, which read as "coming back" again); (2) the doll's next update steps at once (a
+        // console frame's time) and shows that step as it is (no blend back to where the body was before the throw);
+        // the steps after follow on their usual 30 Hz grid from there. Only this call site (return 0x477B90): the other callers (knock-downs, deaths, the piledriver's held
+        // doll, TODO 273) are as before. TF_RAGDOLL_KICK=0: as before.
+        constexpr uint32_t kSetJointVelocity = TF_GA(0x003C65F0u);   // taRagDoll::SetJointVelocity(this, index, const v&)
+        constexpr uint32_t kThrowBackReturn = TF_GA(0x00477B90u);    // its call in the Cybertron throw-back (DoPostUpdate)
+        PS2Runtime::RecompiledFunction g_setJointVelocity = nullptr;
+        bool g_kick = true;
 
         uint32_t word(const uint8_t *rdram, uint32_t a)
         {
@@ -173,9 +198,11 @@ namespace ragdoll_step
             d.time += ctx->f[12];
             d.credit += share;
             const uint32_t ra = getRegU32(ctx, 31);
-            if (d.credit >= 0.999f)
+            const bool kicked = d.kick; // (TODO 906: a throw-back's velocity: this frame steps, whatever the credit)
+            d.kick = false;
+            if (d.credit >= 0.999f || kicked)
             {
-                d.credit = std::max(0.0f, d.credit - 1.0f);
+                d.credit = kicked ? 0.0f : std::max(0.0f, d.credit - 1.0f);
                 readPositions(rdram, d, d.last); // (where this step starts: the blend's start from now on)
                 d.before = true;
                 if (g_log)
@@ -192,12 +219,22 @@ namespace ragdoll_step
                                      d.time / share, d.time);
                     d.time /= share;
                 }
+                if (kicked && !d.first)
+                {
+                    // (TODO 906) a console frame's time, as the console's next frame after the throw steps it
+                    if (g_log)
+                        std::fprintf(stderr, "[ragdoll step] doll %08x: thrown back: steps now, %.4f s (a console frame), shown as it stands\n", self,
+                                     ctx->f[12] / share);
+                    d.time = ctx->f[12] / share;
+                }
                 d.first = false;
                 ctx->f[12] = d.time;
                 d.time = 0.0f;
                 g_update(rdram, ctx, runtime);
                 if (ctx->pc != ra)
                     return; // (stopped part way: shown as it stands)
+                if (kicked)
+                    readPositions(rdram, d, d.last); // (TODO 906: shown where the step left it, not blended back towards the fall)
             }
             else
                 ctx->pc = ra; // (no step this frame)
@@ -210,6 +247,128 @@ namespace ragdoll_step
                     d.shown_[i] = i < d.last.size() ? d.last[i] + (d.real[i] - d.last[i]) * t : d.real[i];
                 writePositions(rdram, d, d.shown_);
                 d.shown = true;
+            }
+        }
+
+        // (TODO 906) taRagDoll::SetJointVelocity: from the Cybertron throw-back, the simulation goes on from the place
+        // shown (where the game set `previous` from), and the doll's next update steps at once.
+        void setJointVelocity(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t ra = getRegU32(ctx, 31), self = getRegU32(ctx, 4), index = getRegU32(ctx, 5);
+            g_setJointVelocity(rdram, ctx, runtime);
+            if (ra != kThrowBackReturn || ctx->pc != ra || tf::port::levelRate() <= 30)
+                return;
+            const auto it = g_dolls.find(self);
+            if (it == g_dolls.end())
+                return; // (not stepped by us: a step every frame, nothing to do)
+            Doll &d = it->second;
+            const uint32_t p = d.particles + kParticleSize * index;
+            if (index >= d.count || !validRange(p, kParticleSize))
+                return;
+            const size_t k = 3u * index;
+            if (d.shown && k + 2u < d.real.size() && k + 2u < d.shown_.size())
+                for (size_t c = 0; c < 3u; ++c)
+                    d.real[k + c] = d.shown_[k + c]; // (goes on from the place shown, the one the game judged and set `previous` from)
+            if (g_log && !d.kick)
+                std::fprintf(stderr, "[ragdoll step] tick %llu doll %08x: Cybertron throw-back (velocity set between steps%s)\n",
+                             static_cast<unsigned long long>(runtime->eeScheduler().currentVSyncTick()), self,
+                             d.shown ? ", the blend shown: the simulation goes on from the place shown" : "");
+            d.kick = true;
+        }
+    }
+
+    // (TODO 906, a tools log: TF_PLANET_LOG=1) One line a frame for each transformer actor in a level with planetary gravity
+    // (Cybertron): after its update (taTransformerActor::TransformerUpdate 0x28E260, a0 the actor), its state (+0xF8), its
+    // scene node's position (+0x0C -> +0x14 -> +0x30), the distance from the planet's centre (the world's origin), the
+    // velocity the controller holds (context +0x7C -> +0x60) and its part along "out", and in a ragdoll state (10, 11) the
+    // state's thrown-back (+0xAF) and recovering (+0xAE) flags.
+    namespace planetlog
+    {
+        constexpr uint32_t kActorUpdate = 0x0028E260u;
+        PS2Runtime::RecompiledFunction g_previous = nullptr;
+
+        float readFloat(const uint8_t *rdram, uint32_t a)
+        {
+            float f = 0.0f;
+            if (validRange(a, 4u))
+                std::memcpy(&f, rdram + a, sizeof(f));
+            return f;
+        }
+
+        void actorUpdate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t actor = getRegU32(ctx, 4), ra = getRegU32(ctx, 31);
+            g_previous(rdram, ctx, runtime);
+            if (ctx->pc != ra || !validRange(actor, 0x200u))
+                return;
+            const uint32_t context = word(rdram, actor + 0x7Cu);
+            if (!validRange(context, 0x220u) || rdram[context + 0x21Bu] == 0u)
+                return;
+            const uint32_t state = word(rdram, actor + 0xF8u), node = word(rdram, actor + 0x0Cu);
+            const uint32_t transform = validRange(node, 0x18u) ? word(rdram, node + 0x14u) : 0u;
+            if (!validRange(transform, 0x40u))
+                return;
+            float pos[3], vel[3];
+            for (uint32_t c = 0; c < 3u; ++c)
+            {
+                pos[c] = readFloat(rdram, transform + 0x30u + 4u * c);
+                vel[c] = readFloat(rdram, context + 0x60u + 4u * c);
+            }
+            const float r = std::sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]);
+            const float out = r > 0.0f ? (vel[0] * pos[0] + vel[1] * pos[1] + vel[2] * pos[2]) / r : 0.0f;
+            int thrown = -1, recovering = -1;
+            if ((state == 10u || state == 11u) && validRange(actor + 0x80u + 4u * state, 4u))
+            {
+                const uint32_t st = word(rdram, actor + 0x80u + 4u * state);
+                if (validRange(st, 0xB0u))
+                    thrown = rdram[st + 0xAFu], recovering = rdram[st + 0xAEu];
+            }
+            std::fprintf(stderr, "[planet] tick %llu actor %08x state %u r %.1f pos %.1f %.1f %.1f v_out %.1f |v| %.1f thrown %d recovering %d\n",
+                         static_cast<unsigned long long>(runtime->eeScheduler().currentVSyncTick()), actor, state, r, pos[0], pos[1], pos[2], out,
+                         std::sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]), thrown, recovering);
+        }
+        // taTransformerStateRagdoll::DoPostUpdate (0x477700, a0 the state, a1 the context, f12 dt): what it judges by, the
+        // scene node's place and the actor's place at the update's start (+0x180), the dot of their difference with the
+        // place (< 0: "moving in"), before the call; the state after.
+        constexpr uint32_t kPostUpdate = TF_GA(0x00477700u);
+        PS2Runtime::RecompiledFunction g_postUpdate = nullptr;
+        void postUpdate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t self = getRegU32(ctx, 4), context = getRegU32(ctx, 5), ra = getRegU32(ctx, 31);
+            const uint32_t actor = word(rdram, context);
+            const float dt = ctx->f[12];
+            const bool planet = validRange(context, 0x220u) && rdram[context + 0x21Bu] != 0u && validRange(actor, 0x200u) && validRange(self, 0xB0u);
+            float node[3] = {}, start[3] = {};
+            int thrown = -1;
+            if (planet)
+            {
+                const uint32_t n = word(rdram, actor + 0x0Cu), transform = validRange(n, 0x18u) ? word(rdram, n + 0x14u) : 0u;
+                for (uint32_t c = 0; c < 3u; ++c)
+                {
+                    node[c] = validRange(transform, 0x40u) ? readFloat(rdram, transform + 0x30u + 4u * c) : 0.0f;
+                    start[c] = readFloat(rdram, actor + 0x180u + 4u * c);
+                }
+                thrown = rdram[self + 0xAFu];
+            }
+            g_postUpdate(rdram, ctx, runtime);
+            if (!planet || ctx->pc != ra)
+                return;
+            const float r = std::sqrt(node[0] * node[0] + node[1] * node[1] + node[2] * node[2]);
+            float dot = 0.0f;
+            for (uint32_t c = 0; c < 3u; ++c)
+                dot += (node[c] - start[c]) * node[c];
+            std::fprintf(stderr, "[planet post] tick %llu r %.1f node %.1f %.1f %.1f start %.1f %.1f %.1f in/out %.1f dt %.4f thrown %d -> state %u\n",
+                         static_cast<unsigned long long>(runtime->eeScheduler().currentVSyncTick()), r, node[0], node[1], node[2], start[0], start[1],
+                         start[2], r > 0.0f ? dot / r : 0.0f, dt, thrown, word(rdram, actor + 0xF8u));
+        }
+        void install(PS2Runtime &runtime)
+        {
+            if (const char *v = std::getenv("TF_PLANET_LOG"); v && *v == '1')
+            {
+                if ((g_previous = runtime.lookupFunction(kActorUpdate)) != nullptr)
+                    runtime.registerFunction(kActorUpdate, actorUpdate);
+                if ((g_postUpdate = runtime.lookupFunction(kPostUpdate)) != nullptr)
+                    runtime.registerFunction(kPostUpdate, postUpdate);
             }
         }
     }
@@ -286,5 +445,10 @@ namespace ragdoll_step
             runtime.registerFunction(kUpdate, update); // (with the step off, the log alone: every frame's step as before)
         else
             g_on = false;
+        if (const char *v = std::getenv("TF_RAGDOLL_KICK"); v && *v == '0')
+            g_kick = false;
+        if (g_on && g_kick && (g_setJointVelocity = runtime.lookupFunction(kSetJointVelocity)) != nullptr)
+            runtime.registerFunction(kSetJointVelocity, setJointVelocity); // (TODO 906: after the call log's, which it then calls)
+        planetlog::install(runtime);
     }
 }

@@ -1,6 +1,9 @@
 # What's new
 
-## Unreleased
+## 1.0.8
+
+**Fixed**
+- Touching Unicron on Cybertron no longer leaves you stuck in the ground at 60 frames a second and above. The blue shield throws you back out, as on the PS2.
 
 ## 1.0.7
 
