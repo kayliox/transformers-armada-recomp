@@ -142,6 +142,7 @@ struct App {
     error: String,
     rx: Option<Receiver<Msg>>,
     child: Arc<Mutex<Option<Arc<winapi::ProcessTree>>>>, // the running step's process tree (Cancel ends it)
+    cancelled: Arc<std::sync::atomic::AtomicBool>, // (Cancel was pressed: no other way to install Git is tried after it)
     update: bool,  // the job updates an installed copy (update.ps1) instead of setting up
     play: bool,    // the game asked for the update (its own "Update now"): it is started again afterwards
     start_game: bool,    // (TODO 426) "Start the game when the update is done" (states\update_options.json, remembered)
@@ -210,6 +211,7 @@ impl App {
             error: String::new(),
             rx: None,
             child: Arc::new(Mutex::new(None)),
+            cancelled: Arc::default(),
             update: false,
             play: false,
             start_game: true,
@@ -349,6 +351,7 @@ impl App {
         let (tx, rx) = channel();
         self.rx = Some(rx);
         self.phase = Phase::Running;
+        self.cancelled = Arc::default();
         self.kept.clear();
         self.forecast.clear();
         self.progress = 0.0;
@@ -371,6 +374,7 @@ impl App {
             hd_while_playing: self.hd_while_playing,
             hd_gentle: self.hd_gentle,
             child: self.child.clone(),
+            cancelled: self.cancelled.clone(),
             update: self.update,
             // (TODO 426, the user 2026-11-18: option 1) the update script starts the game when it ends only when the game
             // asked for the update (its own "Update now"); there the script reads the choice again at its end, so
@@ -441,6 +445,7 @@ impl App {
     }
 
     fn cancel(&mut self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
         let tree = self.child.lock().unwrap().clone();
         if let Some(tree) = tree {
             tree.terminate();
@@ -665,6 +670,7 @@ struct Job {
     hd_while_playing: bool,
     hd_gentle: bool,
     child: Arc<Mutex<Option<Arc<winapi::ProcessTree>>>>, // the running step's process tree (Cancel ends it)
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
     update: bool,
     play: bool,
     wait_pid: u32,
@@ -754,38 +760,37 @@ impl Job {
 
         // Git first: the repository comes with it.
         let _ = tx.send(Msg::Step(STEP_TOOLS));
+        // (a testing aid) TF_SETUP_TEST_GIT=<folder>: a PC without Git. Its own Git is not looked for, winget is the stand-in
+        // winget.exe in that folder (none there: a PC without winget), its package list is not repaired and Git's installer is downloaded and
+        // checked but not started: nothing on the PC changes.
+        let test_dir = std::env::var("TF_SETUP_TEST_GIT").ok().filter(|d| !d.is_empty());
+        if let Some(dir) = &test_dir {
+            path_env = dir.clone();
+        }
         // (a Git that is installed but not on PATH - its "Git Bash only" option, a per-user install - is used where it is)
-        if !has(&path_env, "git") {
+        if test_dir.is_none() && !has(&path_env, "git") {
             path_env = with_git_dir(&path_env);
         }
         if !has(&path_env, "git") {
-            let _ = tx.send(Msg::Detail(STEP_TOOLS, "installing Git (winget)".into()));
-            // (winget's exit code does not decide: "already installed, no newer version" is an error
-            // code too - a player's setup stopped on it. The check after it decides.)
             let git_args = ["install", "--id", "Git.Git", "-e", "--source", "winget", "--accept-package-agreements", "--accept-source-agreements",
                 "--disable-interactivity"];
-            let mut r = self.exec("winget", &git_args, None, &path_env, tx, STEP_TOOLS, &log);
-            path_env = with_git_dir(&fresh_path(&path_env));
-            // (TODO 438) winget's source (its package list) damaged: every winget install fails the same way. Repaired once
-            // ("winget source reset --force", Windows asks for permission), then the install once more.
-            let mut repair = None;
-            if !has(&path_env, "git") && needs_source_repair(&r) {
-                let _ = tx.send(Msg::Detail(STEP_TOOLS, "repairing winget's package list: Windows asks for permission, click Yes".into()));
-                let outcome = source_repair_outcome(&self.exec("powershell", &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", SOURCE_RESET_PS],
-                                                               None, &path_env, tx, STEP_TOOLS, &log));
-                if outcome == SourceRepair::Repaired {
-                    let _ = tx.send(Msg::Detail(STEP_TOOLS, "installing Git (winget, once more after the repair)".into()));
-                    r = self.exec("winget", &git_args, None, &path_env, tx, STEP_TOOLS, &log);
+            let direct = git_direct_ps(GIT_DIRECT_URL, test_dir.is_none());
+            install_git(|way| {
+                let _ = tx.send(Msg::Detail(STEP_TOOLS, way.detail().into()));
+                let ps = |script: &str, path: &str| self.exec("powershell", &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script], None, path, tx, STEP_TOOLS, &log);
+                let r = match way {
+                    // (never the PC's own winget: Windows would find it even though PATH does not name it)
+                    GitWay::Winget | GitWay::WingetAgain if test_dir.is_some() && !has(&path_env, "winget") => Err("winget could not be started: not there (testing aid)".into()),
+                    GitWay::Winget | GitWay::WingetAgain => self.exec("winget", &git_args, None, &path_env, tx, STEP_TOOLS, &log),
+                    GitWay::SourceReset if test_dir.is_some() => Err("winget source reset: not run (testing aid)".into()),
+                    GitWay::SourceReset => ps(SOURCE_RESET_PS, &path_env),
+                    GitWay::Direct => ps(&direct, &path_env),
+                };
+                if test_dir.is_none() && way != GitWay::SourceReset {
                     path_env = with_git_dir(&fresh_path(&path_env));
                 }
-                repair = Some(outcome);
-            }
-            if !has(&path_env, "git") {
-                return Err(match r {
-                    Err(e) => format!("{e}\n\n{}", git_failure_text(&e, repair)),
-                    Ok(()) => "Git was installed but is not found: restart the setup".into(),
-                });
-            }
+                (r, has(&path_env, "git"))
+            }, || self.cancelled.load(std::sync::atomic::Ordering::SeqCst))?;
         }
         let _ = tx.send(Msg::Progress(0.03));
 
@@ -1952,11 +1957,177 @@ fn disk_full(text: &str) -> bool {
         || lower.lines().any(|l| l.trim_end().ends_with("exit code: 112") || l.trim_end().ends_with("exit code: 39"))
 }
 
+/// (TODO 1173) The ways to get Git, in the order install_git tries them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GitWay {
+    Winget,
+    SourceReset, // (TODO 438: winget's package list repaired, then winget once more)
+    WingetAgain,
+    Direct, // (its makers' own installer, without winget)
+}
+
+impl GitWay {
+    /// What the window says while it runs.
+    fn detail(self) -> &'static str {
+        match self {
+            GitWay::Winget => "installing Git (winget)",
+            GitWay::SourceReset => "repairing winget's package list: Windows asks for permission, click Yes",
+            GitWay::WingetAgain => "installing Git (winget, once more after the repair)",
+            GitWay::Direct => "winget could not install Git: downloading it from its makers instead",
+        }
+    }
+}
+
+/// Git installed: with winget, else with its makers' own installer. `attempt` runs one way and says how it went and
+/// whether Git is there now. (winget's exit code does not decide: "already installed, no newer version" is an error code
+/// too - a player's setup stopped on it.) `cancelled`: the player pressed Cancel, nothing else is started.
+fn install_git(mut attempt: impl FnMut(GitWay) -> (Result<(), String>, bool), cancelled: impl Fn() -> bool) -> Result<(), String> {
+    let (mut r, mut there) = attempt(GitWay::Winget);
+    // (TODO 438) winget's source (its package list) damaged: every winget install fails the same way. Repaired once
+    // ("winget source reset --force", Windows asks for permission), then the install once more.
+    let mut repair = None;
+    if !there && !cancelled() && needs_source_repair(&r) {
+        let outcome = source_repair_outcome(&attempt(GitWay::SourceReset).0);
+        if outcome == SourceRepair::Repaired && !cancelled() {
+            (r, there) = attempt(GitWay::WingetAgain);
+        }
+        repair = Some(outcome);
+    }
+    // (TODO 1173) Still no Git, whatever winget's reason (no winget, a list that cannot be updated, an empty download):
+    // Git's own installer from its makers, as setup.ps1 does it for Python and the Build Tools.
+    let mut direct = None;
+    if !there && !cancelled() && git_direct_wanted(&r, repair) {
+        let (d, now) = attempt(GitWay::Direct);
+        there = now;
+        direct = Some(d);
+    }
+    if there {
+        return Ok(());
+    }
+    if cancelled() {
+        return Err("Cancelled.".into());
+    }
+    let winget = r.err().unwrap_or_default();
+    match direct {
+        // (what to do comes first: the programs' own lines can be longer than the window's text field)
+        Some(Err(d)) if !d.contains(GIT_DIRECT_NOT_ARM) => {
+            let before = if winget.is_empty() { String::new() } else { format!("\n\nwinget, before that:\n{winget}") };
+            Err(format!("{}\n\n{d}{before}", git_direct_failure_text(&d)))
+        }
+        Some(Ok(())) => Err("Git was installed but is not found: restart the setup".into()),
+        _ if winget.is_empty() => Err("Git was installed but is not found: restart the setup".into()),
+        _ => Err(format!("{winget}\n\n{}", git_failure_text(&winget, repair))),
+    }
+}
+
+/// (TODO 1173) Whether Git's own installer is tried after winget: always, but not when Windows' question was answered with
+/// No (it would only ask again) and not on a full disk (it would fail the same way). Both have their own text.
+fn git_direct_wanted(install: &Result<(), String>, repair: Option<SourceRepair>) -> bool {
+    repair != Some(SourceRepair::Declined) && !matches!(install, Err(e) if permission_refused(e) || disk_full(e))
+}
+
+/// Whether an installer's words say Windows' permission question was answered with No or closed itself unanswered.
+fn permission_refused(text: &str) -> bool {
+    // (exit code 2: Git's installer when Windows' question was declined or closed itself unanswered - the ThinkPad test)
+    let lower = text.to_ascii_lowercase();
+    lower.contains("you cancelled the installation")
+        || lower.lines().any(|l| ["exit code: 2", "exit code: 1223", "exit code: 1602"].iter().any(|c| l.trim_end().ends_with(c)))
+}
+
+/// (TODO 1173) Whether the words of winget, or of the direct way below, say the download itself failed. A player's screen
+/// (2026-12-23): "Downloaded zero byte installer; ensure that your network connection is working properly." (0x8a150086
+/// that, 0x8a150008 "Downloading installer failed", 0x8a15002e a cut download, 0x80072e.. / 0x80072f.. / 0x801901..
+/// Windows' own network errors.) Keep in step with tools\setup_common.ps1 Test-DownloadFailed.
+fn download_failed(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["zero byte installer", "download request status is not success", "internetopenurl() failed", "the download failed", "0x8a150086", "0x8a150008",
+     "0x8a15002e", "-1978335098", "-1978335224", "-1978335186", "2316632198", "2316632072", "2316632110", "0x80072e", "0x80072f", "0x801901"]
+        .iter().any(|w| lower.contains(w))
+}
+
+/// (TODO 1173) Git for Windows' own installer, from its makers' releases on GitHub. One fixed version, as setup.ps1 does it
+/// for Python: old releases stay online, and this file's signature was looked at (signed by the maker of Git for Windows,
+/// Johannes Schindelin). A newer version: check its signer first.
+const GIT_DIRECT_URL: &str = "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/Git-2.56.1.2-64-bit.exe";
+const GIT_DIRECT_NOT_ARM: &str = "Git directly: not on this processor (ARM64)";
+
+/// (TODO 1173) Git's own installer downloaded, checked (not empty, a valid Authenticode signature by its maker) and run with
+/// its quiet options, the way setup.ps1 does it for Python and the Build Tools (tools\setup_common.ps1 Invoke-DirectInstall).
+/// Anything else that arrives - a proxy's page, a changed file - is deleted, never run. ARM64 PCs: not done (the file is the
+/// x64 one). `start` false: all of it but the start (TF_SETUP_TEST_GIT). Its last line says what went wrong.
+fn git_direct_ps(url: &str, start: bool) -> String {
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$url = '@URL@'
+$dest = Join-Path $env:TEMP "tfa_git_$PID.exe"
+$options = '/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
+function Stop-Git([string]$Line, [int]$Code = 1) { Remove-Item -LiteralPath $dest -ErrorAction SilentlyContinue; Write-Host $Line; exit $Code }
+if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { Stop-Git '@NOTARM@' }
+Write-Host "Downloading Git from its makers, without winget (about 72 MB): $url"
+try {
+    # (an older Windows 10 may not offer TLS 1.2 by itself; 0 = Windows decides)
+    $tls = [Net.ServicePointManager]::SecurityProtocol
+    if ([int]$tls -ne 0) { [Net.ServicePointManager]::SecurityProtocol = $tls -bor [Net.SecurityProtocolType]::Tls12 }
+    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $dest
+    if ((Get-Item -LiteralPath $dest).Length -eq 0) { throw 'the file came empty (zero bytes)' }
+} catch {
+    $why = $_.Exception.GetBaseException()
+    Stop-Git ('Git directly: the download failed: {0} (0x{1:X8})' -f $why.Message, $why.HResult)
+}
+$sig = Get-AuthenticodeSignature -LiteralPath $dest
+$by = "$($sig.SignerCertificate.Subject)"
+if ($sig.Status -ne 'Valid' -or $by -notmatch '(^|, )CN=Johannes Schindelin(,|$)') {
+    Stop-Git "Git directly: the signature is not right, not run ($($sig.Status); signed by: $(if ($by) { $by } else { 'nobody' }))"
+}
+if (-not $@START@) { Stop-Git "Git directly: signature $($sig.Status), $by. Not started (testing aid): $dest $options" }
+Write-Host "Installing Git (signed by its maker, Johannes Schindelin). Windows asks for permission: click Yes"
+try { $p = Start-Process -FilePath $dest -ArgumentList $options -Verb RunAs -Wait -PassThru } catch {
+    if ($_.Exception.NativeErrorCode -eq 1223 -or $_.Exception.Message -match 'canceled by the user|cancelled by the user') {
+        Stop-Git 'Installer failed with exit code: 1223' 1223
+    }
+    Stop-Git "Git directly: the installer did not start: $($_.Exception.Message)"
+}
+if ($p.ExitCode -ne 0) { Stop-Git "Installer failed with exit code: $($p.ExitCode)" $p.ExitCode }
+Stop-Git "Git's installer finished" 0
+"#;
+    script.replace("@URL@", url).replace("@NOTARM@", GIT_DIRECT_NOT_ARM).replace("@START@", if start { "true" } else { "false" })
+}
+
+const GIT_BY_HAND: &str = "Or install Git by hand: https://git-scm.com/download/win (keep the default choices), then run the setup again.";
+
+/// (TODO 1173) What to do when the download itself failed: said as that, not as a damaged package list.
+fn git_download_text() -> String {
+    format!("Git could not be downloaded: something between this PC and github.com stops the download. Things to check, then run the setup again:\n\
+             - the internet connection: does https://github.com open in your browser?\n\
+             - a VPN or a proxy: switch it off while the setup runs.\n\
+             - an antivirus or a firewall: it may block programs that are downloaded (look in its history, and allow the setup there).\n\
+             {GIT_BY_HAND}\nThe game's code comes from github.com too, so the setup needs that address either way.")
+}
+
+/// (TODO 1173) What to do when the direct way failed as well, from its last lines.
+fn git_direct_failure_text(d: &str) -> String {
+    if permission_refused(d) || disk_full(d) || download_failed(d) {
+        git_failure_text(d, None)
+    } else if d.contains("the signature is not right") {
+        format!("What was downloaded is not Git's installer as its makers signed it, so the setup did not run it. A proxy, a VPN or an \
+                 antivirus may have put something else in its place, or Windows could not check the signature (Windows Update switched off \
+                 for long). Switch a VPN or proxy off, then run the setup again.\n{GIT_BY_HAND}")
+    } else {
+        format!("winget could not install Git, and Git's own installer stopped too (its lines are below). Check that Windows' drive has \
+                 1 GB free and that no antivirus blocks it, then run the setup again.\n{GIT_BY_HAND}")
+    }
+}
+
 /// What to do when Git could not be installed, from what winget said (`e`: its last lines, or why it did not start) and
 /// how the repair of winget's source went, if one was tried.
 fn git_failure_text(e: &str, repair: Option<SourceRepair>) -> String {
     let lower = e.to_ascii_lowercase();
-    let by_hand = "Or install Git by hand: https://git-scm.com/download/win (keep the default choices), then run the setup again.";
+    let by_hand = GIT_BY_HAND;
+    // (TODO 1173: before the package list: a player whose downloads all came empty was told his list was damaged)
+    if repair != Some(SourceRepair::Declined) && download_failed(e) && !disk_full(e) {
+        return git_download_text();
+    }
     // (TODO 438) winget's package list damaged, and the setup's own repair declined or no help
     if repair == Some(SourceRepair::Declined) || winget_source_broken(e) {
         let tried = match repair {
@@ -1976,10 +2147,7 @@ fn git_failure_text(e: &str, repair: Option<SourceRepair>) -> String {
                         which come next, about 7 GB, even when the game goes on another drive. Free some space on it (Windows Settings > \
                         System > Storage, or Disk Cleanup), then run the setup again: finished steps are kept.\n{by_hand}");
     }
-    // (exit code 2: Git's installer when Windows' question was declined or closed itself unanswered - the ThinkPad test)
-    let cancelled = lower.contains("you cancelled the installation")
-        || lower.lines().any(|l| l.trim_end().ends_with("exit code: 2") || l.trim_end().ends_with("exit code: 1223") || l.trim_end().ends_with("exit code: 1602"));
-    if cancelled {
+    if permission_refused(e) {
         format!("Windows asked for permission to install Git and nobody answered (or No was chosen). The question may show only as \
                  a flashing shield button in the taskbar, and it closes by itself after about 2 minutes. Run the setup again and click Yes.\n{by_hand}")
     } else if lower.contains("winget could not be started") {
@@ -3042,6 +3210,165 @@ mod path_tests {
         assert!(!git_failure_text("Installer failed with exit code: 21", None).contains("nobody answered"));
         assert!(git_failure_text("winget could not be started: program not found", None).contains("App Installer"));
         assert!(git_failure_text("something else", None).contains("https://git-scm.com/download/win"));
+    }
+}
+
+// (TODO 1173) Git without winget: which failure goes which way (winget and the download stood in for), and the real script
+// against a small web server on this PC. Git's installer itself is never started here.
+#[cfg(test)]
+mod git_direct_tests {
+    use super::*;
+
+    // (the player's screen, 2026-12-23)
+    const ZERO_BYTES: &str = "Failed in attempting to update the source: winget\nFound Git [Git.Git] Version 2.42.0.2\n\
+                              Downloading https://github.com/git-for-windows/git/releases/download/v2.42.0.windows.2/Git-2.42.0.2-64-bit.exe\n\
+                              Downloaded zero byte installer; ensure that your network connection is working properly.";
+    const NO_WINGET: &str = "winget could not be started: program not found";
+    const NO_DOWNLOAD: &str = "Git directly: the download failed: The remote name could not be resolved: 'github.com' (0x80131509)";
+
+    /// install_git with each way's outcome given: None = Git is there after it, Some(words) = it failed with them. Which ways
+    /// were tried, and the result.
+    fn run(outcomes: &[(GitWay, Option<&str>)]) -> (Vec<GitWay>, Result<(), String>) {
+        let mut tried = Vec::new();
+        let r = install_git(|way| {
+            tried.push(way);
+            let (_, o) = outcomes.iter().find(|(w, _)| *w == way).unwrap_or_else(|| panic!("{way:?} was not expected"));
+            match o {
+                None => (Ok(()), way != GitWay::SourceReset),
+                Some("") => (Ok(()), false), // (it said it worked, and no Git)
+                Some(e) => (Err(e.to_string()), false),
+            }
+        }, || false);
+        (tried, r)
+    }
+
+    #[test]
+    fn every_other_winget_failure_goes_to_gits_own_installer() {
+        use GitWay::*;
+        assert_eq!(run(&[(Winget, None)]), (vec![Winget], Ok(())));
+        for e in [NO_WINGET, "Downloaded zero byte installer; ensure that your network connection is working properly.", "Installer hash does not match",
+                  "Installer failed with exit code: 1", "No package found matching input criteria.", "something never seen", ""] {
+            assert_eq!(run(&[(Winget, Some(e)), (Direct, None)]), (vec![Winget, Direct], Ok(())), "{e}");
+        }
+        // (the player's: the list could not be updated, the reset did not help, the download came empty)
+        assert_eq!(run(&[(Winget, Some(ZERO_BYTES)), (SourceReset, Some("winget source reset: exit code 1")), (Direct, None)]),
+                   (vec![Winget, SourceReset, Direct], Ok(())));
+        assert_eq!(run(&[(Winget, Some(ZERO_BYTES)), (SourceReset, None), (WingetAgain, Some(ZERO_BYTES)), (Direct, None)]),
+                   (vec![Winget, SourceReset, WingetAgain, Direct], Ok(())));
+        assert_eq!(run(&[(Winget, Some(ZERO_BYTES)), (SourceReset, None), (WingetAgain, None)]), (vec![Winget, SourceReset, WingetAgain], Ok(())));
+    }
+
+    #[test]
+    fn a_no_to_windows_question_and_a_full_disk_stop_there() {
+        use GitWay::*;
+        for (e, says) in [("You cancelled the installation.\nInstaller failed with exit code: 2", "click Yes"), ("Installer failed with exit code: 1223", "click Yes"),
+                          ("Installer failed with exit code: 2147942512", "Not enough free disk space"),
+                          ("0x80070070 : There is not enough space on the disk.", "Not enough free disk space")] {
+            let (tried, r) = run(&[(Winget, Some(e))]);
+            assert_eq!(tried, [Winget], "{e}");
+            assert!(r.unwrap_err().contains(says), "{e}");
+        }
+        let (tried, r) = run(&[(Winget, Some(ZERO_BYTES)), (SourceReset, Some("winget source reset: Windows' permission was not given"))]);
+        assert_eq!(tried, [Winget, SourceReset]);
+        assert!(r.unwrap_err().contains("permission was not given"));
+    }
+
+    #[test]
+    fn nothing_more_is_started_after_cancel() {
+        for stop_after in [GitWay::Winget, GitWay::SourceReset, GitWay::Direct] {
+            let (last, stop) = (std::cell::Cell::new(None), std::cell::Cell::new(false));
+            let r = install_git(|way| {
+                last.set(Some(way));
+                stop.set(way == stop_after);
+                (if way == GitWay::SourceReset { Ok(()) } else { Err(ZERO_BYTES.into()) }, false)
+            }, || stop.get());
+            assert_eq!((last.get(), r), (Some(stop_after), Err("Cancelled.".to_string())));
+        }
+    }
+
+    #[test]
+    fn a_failure_is_named_as_what_it_was() {
+        use GitWay::*;
+        let fail = |winget: &str, direct: &str| run(&[(Winget, Some(winget)), (Direct, Some(direct))]).1.unwrap_err();
+        // (the download failed: that, with what to check, and no word of a damaged package list)
+        let t = fail(NO_WINGET, NO_DOWNLOAD);
+        assert!(t.starts_with("Git could not be downloaded") && t.contains(NO_DOWNLOAD) && t.contains(NO_WINGET), "{t}");
+        for w in ["VPN", "proxy", "antivirus", "firewall", "https://git-scm.com/download/win"] {
+            assert!(t.contains(w), "{w}: {t}");
+        }
+        let t = run(&[(Winget, Some(ZERO_BYTES)), (SourceReset, Some("x")), (Direct, Some(NO_DOWNLOAD))]).1.unwrap_err();
+        assert!(t.starts_with("Git could not be downloaded") && !t.contains("damaged package list"), "{t}");
+        // (the direct installer's own ends)
+        assert!(fail(NO_WINGET, "Installer failed with exit code: 1223").contains("click Yes"));
+        assert!(fail(NO_WINGET, "Git directly: the download failed: There is not enough space on the disk. (0x80070070)").contains("Not enough free disk space"));
+        assert!(fail(NO_WINGET, "Git directly: the signature is not right, not run (NotSigned; signed by: nobody)").contains("did not run it"));
+        assert!(fail(NO_WINGET, "Installer failed with exit code: 5").contains("stopped too"));
+        assert!(run(&[(Winget, Some(NO_WINGET)), (Direct, Some(""))]).1.unwrap_err().contains("restart the setup"));
+        // (an ARM64 PC: winget's failure and its text, as before - but an empty download is said as that there too)
+        assert!(fail(NO_WINGET, GIT_DIRECT_NOT_ARM).contains("App Installer"));
+        assert!(fail("Downloaded zero byte installer; x", GIT_DIRECT_NOT_ARM).contains("Git could not be downloaded"));
+        // (no dashes in what a player reads)
+        for t in [git_download_text(), git_direct_failure_text("the signature is not right"), git_direct_failure_text("x")] {
+            assert!(!t.contains('\u{2014}') && !t.contains('\u{2013}'), "{t}");
+        }
+    }
+
+    #[cfg(windows)]
+    fn run_script(url: &str) -> (i32, String) {
+        let out = Command::new(program("powershell")).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &git_direct_ps(url, false)])
+            .env_remove("PSModulePath").output().unwrap();
+        (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    }
+
+    /// The script as the setup runs it, against downloads that go wrong: none of them may pass the check.
+    #[cfg(windows)]
+    #[test]
+    fn a_bad_download_is_never_run() {
+        use std::io::{Read, Write};
+        if std::env::var("PROCESSOR_ARCHITECTURE").is_ok_and(|a| a == "ARM64") {
+            return;
+        }
+        let serve = |status: &'static str, body: Vec<u8>| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/Git.exe", server.local_addr().unwrap());
+            std::thread::spawn(move || {
+                let (mut c, _) = server.accept().unwrap();
+                let _ = c.read(&mut [0u8; 4096]);
+                let _ = write!(c, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = c.write_all(&body);
+            });
+            url
+        };
+        let (code, text) = run_script(&serve("200 OK", Vec::new()));
+        assert!(code == 1 && text.contains("came empty") && download_failed(&text), "{text}");
+        let (code, text) = run_script(&serve("403 Forbidden", b"no".to_vec()));
+        assert!(code == 1 && text.contains("403") && download_failed(&text), "{text}");
+        // (nothing listens there any more)
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let (code, text) = run_script(&format!("http://{gone}/Git.exe"));
+        assert!(code == 1 && download_failed(&text), "{text}");
+        // (a proxy's page; a program nobody signed: this test's own)
+        for body in [b"<html>Please sign in</html>".to_vec(), std::fs::read(std::env::current_exe().unwrap()).unwrap()] {
+            let (code, text) = run_script(&serve("200 OK", body));
+            assert!(code == 1 && text.contains("the signature is not right") && !download_failed(&text), "{text}");
+        }
+        // (a good signature of somebody else: Microsoft's)
+        let edge = ["ProgramFiles(x86)", "ProgramFiles"].iter().filter_map(|v| std::env::var(v).ok())
+            .map(|d| Path::new(&d).join(r"Microsoft\EdgeUpdate\MicrosoftEdgeUpdate.exe")).find(|p| p.is_file());
+        if let Some(edge) = edge {
+            let (code, text) = run_script(&serve("200 OK", std::fs::read(edge).unwrap()));
+            assert!(code == 1 && text.contains("the signature is not right, not run (Valid; signed by: CN=Microsoft"), "{text}");
+        }
+    }
+
+    /// The real file, by hand (it downloads 72 MB): <test exe> --ignored --exact git_direct_tests::the_real_download --nocapture
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn the_real_download() {
+        let (_, text) = run_script(GIT_DIRECT_URL);
+        println!("{text}");
+        assert!(text.contains("signature Valid, CN=Johannes Schindelin") && text.contains("/VERYSILENT"), "{text}");
     }
 }
 
