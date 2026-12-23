@@ -1,5 +1,11 @@
 # What's new
 
+## 1.0.9
+
+**Fixed**
+- The setup no longer stops at "Tools" when Windows' package manager (winget) is missing or cannot download. It gets Git, Python and the Build Tools straight from their makers instead, and checks their signatures first.
+- When a download fails, the setup says so and names what to check, instead of speaking of a damaged package list.
+
 ## 1.0.8
 
 **Fixed**
