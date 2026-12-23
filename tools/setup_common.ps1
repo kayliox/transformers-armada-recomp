@@ -527,12 +527,37 @@ function Get-InstallerExitCode($Code, [string]$Output) {
     return (ConvertTo-ExitCode $Code)
 }
 
+# (TODO 443) Disk full: ERROR_DISK_FULL 112 / ERROR_HANDLE_DISK_FULL 39, as themselves or as HRESULTs (0x80070070 =
+# 2147942512 = -2147024784, 0x80070027).
+function Test-DiskFull($Code, [string]$Output) {
+    return ((Get-InstallerExitCode $Code $Output) -in 112, 39, -2147024784, -2147024857 -or
+        $Output -match "0x80070070|0x80070027|2147942512|2147942439|-2147024784|-2147024857|not enough (free )?(disk )?space|There is not enough space|disk is full")
+}
+
+# (TODO 1173) Whether the download itself failed, winget's or the direct one below ("Downloaded zero byte installer" on a
+# player's PC, 2026-12-23) - no installer ran. winget's codes: 0x8a150008 = -1978335224 the download failed, 0x8a150086 =
+# -1978335098 it came empty, 0x8a15002e = -1978335186 it was cut. Keep in step with installer\src\main.rs download_failed.
+function Test-DownloadFailed($Code, [string]$Output) {
+    if ($Output -match "Installer failed with exit code") { return $false }
+    return ((ConvertTo-ExitCode $Code) -in -1978335224, -1978335098, -1978335186 -or
+        $Output -match "zero byte installer|Download request status is not success|InternetOpenUrl\(\) failed|the download failed|0x8a150086|0x8a150008|0x8a15002e|-1978335098|-1978335224|-1978335186|2316632198|2316632072|2316632110|0x80072e|0x80072f|0x801901")
+}
+
+# (TODO 1173) Whether winget gave up before the maker's installer ran, whatever the reason and the language winget speaks:
+# the maker's installer, downloaded directly, can still work. Not when the installer itself ran and failed (0x8a150006 =
+# -1978335226, and 0x8a150101 to 0x8a150115: in use, disk full, cancelled, a restart ...): it would fail the same way.
+function Test-WingetGaveUp($Code, [string]$Output) {
+    $c = ConvertTo-ExitCode $Code
+    return ($null -ne $c -and $c -ne 0 -and $c -ne -1978335226 -and -not ($c -ge -1978334975 -and $c -le -1978334955) -and
+        $Output -notmatch "Installer failed with exit code")
+}
+
 function Get-InstallFailureMeaning($Code, [string]$Output) {
+    $download = Test-DownloadFailed $Code $Output
+    $full = Test-DiskFull $Code $Output
     $Code = Get-InstallerExitCode $Code $Output
-    # (TODO 443) Disk full: ERROR_DISK_FULL 112 / ERROR_HANDLE_DISK_FULL 39, as themselves or as HRESULTs (0x80070070 =
-    # 2147942512 = -2147024784, 0x80070027). First: a full disk makes other installers' words misleading.
-    if ($Code -in 112, 39, -2147024784, -2147024857 -or
-        $Output -match "0x80070070|0x80070027|2147942512|2147942439|-2147024784|-2147024857|not enough (free )?(disk )?space|There is not enough space|disk is full") {
+    # (first: a full disk makes other installers' words misleading)
+    if ($full) {
         $free = Get-SystemDriveFreeGB
         $now = if ($null -ne $free) { " (it has $free GB free now)" } else { "" }
         return ("not enough free disk space. Microsoft's C++ Build Tools need about 7 GB free on Windows' drive $env:SystemDrive$now, " +
@@ -543,7 +568,13 @@ function Get-InstallFailureMeaning($Code, [string]$Output) {
         # (2: Git's installer (Inno Setup) when Windows' question was declined or closed itself unanswered - the ThinkPad test)
         return "Windows asked for permission to install and nobody answered (or No was chosen). The question may show only as a flashing shield button in the taskbar, and it closes by itself after about 2 minutes. Run the setup again and click Yes."
     }
-    if ($Output -match "hash does not match|0x8a150008|-1978335224|2316632072") {
+    if ($Output -match "the signature is not right") {
+        return "what was downloaded is not the maker's signed installer, so it was not run. A proxy, a VPN or an antivirus may have put something else in its place: switch a VPN or proxy off, then run the setup again."
+    }
+    if ($download) {
+        return "the download failed. Check the internet connection, and whether a VPN, a proxy, an antivirus or a firewall stops the download, then run the setup again: finished steps are kept."
+    }
+    if ($Code -eq -1978335215 -or $Output -match "hash does not match|0x8a150011|-1978335215|2316632081") {
         return "winget found that the download changed since its package list was made (it happens to the Build Tools after Microsoft updates them)."
     }
     if ($Code -in 3010, 1641) { return "installed: Windows has to restart before it can be used." }
@@ -600,11 +631,15 @@ function Invoke-DirectInstall([string]$Tool, [string]$Path = "") {
     try {
         Write-Host "Downloading $url"
         $pp = $ProgressPreference; $ProgressPreference = "SilentlyContinue"
-        try { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $dest } finally { $ProgressPreference = $pp }
+        try { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $dest } catch {
+            $why = $_.Exception.GetBaseException()
+            return @{ Code = -1; Output = ("the download failed: {0} (0x{1:X8}), {2}" -f $why.Message, $why.HResult, $url) }
+        } finally { $ProgressPreference = $pp }
+        if ((Get-Item -LiteralPath $dest).Length -eq 0) { return @{ Code = -1; Output = "the download failed: the file came empty (zero bytes), $url" } }
         $sig = Get-AuthenticodeSignature -LiteralPath $dest
         if ($sig.Status -ne "Valid" -or "$($sig.SignerCertificate.Subject)" -notmatch [regex]::Escape($signer)) {
             Remove-Item -LiteralPath $dest -ErrorAction SilentlyContinue
-            return @{ Code = -1; Output = "the download from $url is not signed by $signer ($($sig.Status)): not run" }
+            return @{ Code = -1; Output = "the signature is not right: the download from $url is not signed by $signer ($($sig.Status)), not run" }
         }
         $ask = if ($elevate) { " - Windows asks for permission: click Yes" } else { "" }
         Write-Host "Running $file (signed by $signer)$ask"
@@ -701,7 +736,10 @@ function Install-MissingPrerequisites([string[]]$Missing) {
         $inner = [regex]::Match("$out", "Installer failed with exit code: (-?\d+)").Groups[1].Value
         $permission = ("$out" -match "You cancelled the installation") -or ($code -in 1223, 1602, 5004) -or ($inner -in "2", "1223", "1602", "5004")
         $sourceBroken = ($sourceState -in "declined", "failed") -or ($sourceState -eq "" -and (Test-WingetSourceBroken "$out"))
-        if (($wingetProblem -or $sourceBroken -or "$out" -match "hash does not match|already installed|No newer package versions") -and -not $permission -and $m -in "vs", "python") {
+        # (TODO 1173: any winget failure before the installer ran, an empty download too - it used to stop here with the steps by hand)
+        $gaveUp = $fix.Count -eq 0 -and (Test-WingetGaveUp $code "$out")
+        if (($wingetProblem -or $sourceBroken -or $gaveUp -or "$out" -match "hash does not match|already installed|No newer package versions") -and
+            -not $permission -and -not (Test-DiskFull $code "$out") -and $m -in "vs", "python") {
             Write-Host "`n==> Installing $($how[$m][0]) with its maker's own installer" -ForegroundColor Cyan
             $vsDir = ""
             if ($m -eq "vs") {

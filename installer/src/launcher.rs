@@ -68,7 +68,7 @@ fn prepare(opts: &Options, revision: Option<String>) -> Result<(), String> {
     let job = Job {
         repo_url: REPO_URL.into(), mods: false, retail: opts.iso.to_string_lossy().into_owned(),
         prototype: String::new(), folder: opts.folder.clone(), hd: false, hd_quality: HdQuality::Fast,
-        hd_while_playing: false, hd_gentle: false, child: Arc::new(Mutex::new(None)), update: false,
+        hd_while_playing: false, hd_gentle: false, child: Arc::new(Mutex::new(None)), cancelled: Arc::default(), update: false,
         play: false, wait_pid: 0, source_ref: revision, managed: true,
     };
     let (tx, rx) = channel();

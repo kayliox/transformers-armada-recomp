@@ -90,6 +90,9 @@ $already = "-1978335189|Found an existing package already installed. Trying to u
 # (winget's words on a player's screenshot, TODO 438: its source catalogue damaged)
 $srcBroken = "-1978335217|Failed when opening source(s); try the 'source reset' command if the problem persists.\nAn unexpected error occurred while executing the command:\n0x8a15000f : Data required by the source is missing|0"
 $okInstall = "0|Successfully installed|1"
+# (winget's words on a player's screenshot, TODO 1173: 0x8a150086)
+$zeroBytes = "-1978335098|Downloading https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe
+Downloaded zero byte installer; ensure that your network connection is working properly.|0"
 $scenarios = @(
     @{ Name = "everything installs"; Env = @{ SIM_MISSING = "git,python,vs" }
        Expect = { param($r) $r.Still.Count -eq 0 } },
@@ -148,6 +151,18 @@ $scenarios = @(
     @{ Name = "TODO 443: an unknown code past Int32 (0x80070001 unsigned): shown with its hex, no cast error"
        Env = @{ SIM_MISSING = "vs"; SIM_VS = "-1978335226|Installer failed with exit code: 2147942401|0" }
        Expect = { param($r) ($r.Report -join "`n") -match "exit code 2147942401 \(0x80070001\)" } },
+    @{ Name = "TODO 1173: winget's download came empty: Python and the Build Tools from their makers"
+       Env = @{ SIM_MISSING = "python,vs"; SIM_PYTHON = $zeroBytes; SIM_VS = $zeroBytes; SIM_DIRECT_PYTHON = "0|1"; SIM_DIRECT_VS = "0|1" }
+       Expect = { param($r) $r.Still.Count -eq 0 -and ($global:SimCalls -join ",") -eq "python,direct-python,vs,direct-vs" } },
+    @{ Name = "TODO 1173: winget gave up for a reason in another language: the makers' installers too"
+       Env = @{ SIM_MISSING = "python"; SIM_PYTHON = "-1978335224|Fehler beim Herunterladen|0"; SIM_DIRECT_PYTHON = "0|1" }
+       Expect = { param($r) $r.Still.Count -eq 0 -and ($global:SimCalls -join ",") -eq "python,direct-python" } },
+    @{ Name = "TODO 1173: the installer itself ran and failed (winget in another language): not run a second time"
+       Env = @{ SIM_MISSING = "vs"; SIM_VS = "-1978335226|Fehler bei der Installation: 1618|0" }
+       Expect = { param($r) $r.Still.Count -eq 1 -and ($global:SimCalls -join ",") -eq "vs" } },
+    @{ Name = "TODO 1173: winget has no space for the download: no direct download, the disk is named"
+       Env = @{ SIM_MISSING = "vs"; SIM_VS = "-2147024784|0x80070070 : There is not enough space on the disk.|0" }
+       Expect = { param($r) ($global:SimCalls -join ",") -eq "vs" -and ($r.Report -join "`n") -match "not enough free disk space" } },
     @{ Name = "ARM64 PC"; Env = @{ SIM_MISSING = "vs"; SIM_VS = "1|Installer failed with exit code: 1|0"; PROCESSOR_ARCHITECTURE = "ARM64" }
        Expect = { param($r) ($r.Report -join "`n") -match "ARM" -and ($r.Report -join "`n") -match "exit code 1" } }
 )
@@ -224,6 +239,26 @@ Check ((Get-InstallFailureMeaning 5003 "") -match "could not download") "5003: n
 Check ((Get-InstallFailureMeaning 1618 "") -match "another program was installing") "1618: another install running"
 Check ((Get-InstallFailureMeaning 1 "") -eq "") "an unknown code: nothing made up"
 Check ((Test-WingetSourceBroken "Installer failed with exit code: 2316632079")) "winget's source code printed unsigned (0x8a15000f)"
+
+Write-Host "2c. a download that fails is said as that (TODO 1173)"
+Check ((Get-InstallFailureMeaning -1978335098 "Downloaded zero byte installer; ensure that your network connection is working properly.") -match "the download failed.*VPN.*proxy.*antivirus") "winget's empty download"
+Check ((Get-InstallFailureMeaning -1978335224 "") -match "the download failed" -and (Get-InstallFailureMeaning -1978335215 "") -match "download changed") "0x8a150008 = the download failed, 0x8a150011 = it changed"
+Check (-not (Test-DownloadFailed 1 "Downloaded zero byte installer`nInstaller failed with exit code: 1603")) "an installer that ran after all: its own code counts"
+# (the real Invoke-DirectInstall, the web stood in for; nothing may be started)
+function Start-Process { throw "started" }
+function Invoke-WebRequest { param([switch]$UseBasicParsing, $Uri, $OutFile) & $script:SimWeb $OutFile }
+foreach ($t in "python", "vs") {
+    $script:SimWeb = { param($f) [IO.File]::WriteAllBytes($f, [byte[]]@()) }
+    $r = Invoke-DirectInstall $t
+    Check ($r.Code -eq -1 -and (Get-InstallFailureMeaning $r.Code $r.Output) -match "the download failed") "${t}: an empty file: $($r.Output)"
+    $script:SimWeb = { param($f) throw [Net.WebException]::new("The remote name could not be resolved") }
+    $r = Invoke-DirectInstall $t
+    Check ($r.Code -eq -1 -and (Get-InstallFailureMeaning $r.Code $r.Output) -match "the download failed") "${t}: no connection: $($r.Output)"
+    $script:SimWeb = { param($f) [IO.File]::WriteAllText($f, "<html>Please sign in</html>") }
+    $r = Invoke-DirectInstall $t
+    Check ($r.Code -eq -1 -and (Get-InstallFailureMeaning $r.Code $r.Output) -match "not the maker's signed installer") "${t}: a proxy's page instead of the file: $($r.Output)"
+}
+Remove-Item Function:\Start-Process, Function:\Invoke-WebRequest
 
 Write-Host "3. an antivirus taking a program built on this PC (build.ps1)"
 # (build.ps1's own functions, taken out of it by the PowerShell parser: running it would build)

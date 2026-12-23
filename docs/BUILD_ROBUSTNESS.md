@@ -20,6 +20,7 @@ update path (update.ps1), **X** first start after the build.
 | (0.2.7) | T | "pip install cmake failed" | another program's Python (Inkscape) first on PATH | real-Python detection | PC state |
 | (0.6.x) | T | "not found yet: python" | Store shortcut / per-user Python; winget trusts "already installed" | each tool checked after its install | PC state |
 | 438 | T | "Git could not be installed or found" (winget 0x8a15000f) | damaged winget source catalogue | text matcher, `winget source reset` once | PC state |
+| 1173 | T | "Downloaded zero byte installer" (winget 0x8a150086), or no winget at all | winget cannot download on this PC (its list cannot be updated, a VPN, a proxy, an antivirus) | Git, Python and the Build Tools from their makers whatever winget's reason, signature checked; a failed download is named as that | PC state |
 | 419 | T | "CMake ... still does not know Visual Studio Build Tools 2022" | a [string] parameter turned $null into "" (our bug) | regression test | our regression |
 | 407 | T/R | (VS 2026 only) "could not find any instance of Visual Studio" | pip CMake older than the PC's Visual Studio | Get-VsUnknownToCmake, pip upgrade | toolchain variance |
 | (0.2.x) | D | "detected dubious ownership" | install on exFAT / FAT32 | safe.directory for our git calls | PC state |
